@@ -114,6 +114,9 @@ step start event =
     s.partial.extend_from_slice (&b)
     lines (&mut s)
   | event is Event::Tick    =
+    -- Over the cap little is written, so a failed write would not tell for long.
+    | reader_gone () = s.shared.shut.store true Ordering::SeqCst
+
     s.secs += 1
     secs = s.secs
     out  = tick (&mut s.engine) secs
@@ -148,6 +151,14 @@ drive kind shared events =
   (live.run_fold_effect (session kind ours) (move \s e -> sync (move \-> step s e))).map close
 
 rust """
+  /// Whether the other end of stdout, a pipe, is closed.
+  fn reader_gone() -> bool {
+      let mut out = libc::pollfd { fd: 1, events: 0, revents: 0 };
+      // SAFETY: poll(2) on one pollfd that outlives the call, without waiting.
+      let ready = unsafe { libc::poll(&mut out, 1, 0) };
+      ready > 0 && out.revents & libc::POLLERR != 0
+  }
+
   /// Bytes as they arrive on fd (a pipe), then End.
   fn bytes(fd: std::os::fd::OwnedFd, shared: Arc<Shared>) -> Stream<Event, Never, HNil> {
       let file = tokio::fs::File::from_std(std::fs::File::from(fd));
