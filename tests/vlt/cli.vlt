@@ -239,3 +239,17 @@ test "VRUN_DISABLED=1 turns it off: the hook is silent and commands run untouche
   assert_eq! \-> (out (&o)).lines ().count () \-> 62
   assert_eq! \-> (raw_files "off").len () \-> 0
   gone "off"
+
+test "a reader that goes away ends the command, as without vrun"
+  since = Instant::now ()
+  o     = bash "sigpipe" "yes | vrun filter text | head -n 1; vrun -- yes | head -n 1"
+  assert_eq! \-> out (&o) \-> "y\ny\n"
+  assert! \-> since.elapsed () < Duration::from_secs 15
+  gone "sigpipe"
+
+test "a filter that is the only one stopped does not go on for ever"
+  since = Instant::now ()
+  o     = bash "alone" "yes some line of text | timeout 1 vrun filter text | tail -n 1"
+  assert! \-> (out (&o)).starts_with "[vrun] " \-> "{out (&o)}"
+  assert! \-> since.elapsed () < Duration::from_secs 20
+  gone "alone"
