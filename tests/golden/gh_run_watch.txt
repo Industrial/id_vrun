@@ -1,0 +1,88 @@
+Refreshing run status every 10 seconds. Press Ctrl+C to quit.
+
+* main CI · 51991956687
+Triggered via push about 4 minutes ago
+
+JOBS
+* reproduce (ID 160752028720)
+  ✓ Set up job
+  ✓ Run actions/checkout@v4
+  ✓ Run cachix/install-nix-action@v31
+  ✓ Build
+  * Rebuild and compare (fails if the outputs differ)
+  * Post Run actions/checkout@v4
+✓ gitleaks in 25s (ID 160752028959)
+  ✓ Set up job
+  ✓ Run actions/checkout@v4
+  ✓ Run cachix/install-nix-action@v31
+  ✓ Run nix run nixpkgs#gitleaks -- git --redact --no-banner .
+  ✓ Post Run actions/checkout@v4
+  ✓ Complete job
+✓ flake in 1m45s (ID 160752028992)
+  ✓ Set up job
+  ✓ Run actions/checkout@v4
+  ✓ Run cachix/install-nix-action@v31
+  ✓ Run git ls-files -z "*.nix" | xargs -0 nix run nixpkgs#alejandra -- --check --quiet
+  ✓ Run nix flake check -L
+  ✓ Post Run actions/checkout@v4
+  ✓ Complete job
+X devenv in 1m42s (ID 160752029003)
+  ✓ Set up job
+  ✓ Run actions/checkout@v4
+  ✓ Run cachix/install-nix-action@v31
+  X Run nix profile install nixpkgs#devenv
+  - Run devenv shell -- check
+  ✓ Post Run actions/checkout@v4
+  ✓ Complete job
+
+ANNOTATIONS
+! Node.js 20 is deprecated. The following actions target Node.js 20 but are being forced to run on Node.js 24: actions/checkout@v4. For more information see: https://github.blog/changelog/2025-09-19-deprecation-of-node-20-on-github-actions-runners/
+devenv: .github#2
+
+X Process completed with exit code 1.
+devenv: .github#569
+
+X main CI · 51991956687
+Triggered via push about 4 minutes ago
+
+JOBS
+✓ reproduce in 3m22s (ID 160752028720)
+  ✓ Set up job
+  ✓ Run actions/checkout@v4
+  ✓ Run cachix/install-nix-action@v31
+  ✓ Build
+  ✓ Rebuild and compare (fails if the outputs differ)
+  ✓ Post Run actions/checkout@v4
+  ✓ Complete job
+✓ gitleaks in 25s (ID 160752028959)
+  ✓ Set up job
+  ✓ Run actions/checkout@v4
+  ✓ Run cachix/install-nix-action@v31
+  ✓ Run nix run nixpkgs#gitleaks -- git --redact --no-banner .
+  ✓ Post Run actions/checkout@v4
+  ✓ Complete job
+✓ flake in 1m45s (ID 160752028992)
+  ✓ Set up job
+  ✓ Run actions/checkout@v4
+  ✓ Run cachix/install-nix-action@v31
+  ✓ Run git ls-files -z "*.nix" | xargs -0 nix run nixpkgs#alejandra -- --check --quiet
+  ✓ Run nix flake check -L
+  ✓ Post Run actions/checkout@v4
+  ✓ Complete job
+X devenv in 1m42s (ID 160752029003)
+  ✓ Set up job
+  ✓ Run actions/checkout@v4
+  ✓ Run cachix/install-nix-action@v31
+  X Run nix profile install nixpkgs#devenv
+  - Run devenv shell -- check
+  ✓ Post Run actions/checkout@v4
+  ✓ Complete job
+
+ANNOTATIONS
+! Node.js 20 is deprecated. The following actions target Node.js 20 but are being forced to run on Node.js 24: actions/checkout@v4. For more information see: https://github.blog/changelog/2025-09-19-deprecation-of-node-20-on-github-actions-runners/
+devenv: .github#2
+
+X Process completed with exit code 1.
+devenv: .github#569
+
+[vrun] left out: 23 earlier refreshes. Raw output (919 lines): /raw
