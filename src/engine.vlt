@@ -243,27 +243,60 @@ watch e out raw =
   again  = !(heading (&first)).is_empty () && heading (&first) == heading (&line)
   | (banner || again) && !(first.is_empty ()) =
     old = std::mem::take (&mut e.frame)
-    e.started := true
-    e.counts.insert Noise::Frame (1 + (e.counts.get (&Noise::Frame)).copied ().unwrap_or 0)
-    mut it = old.into_iter ()
-    loop
-      Some l = it.next () else break
-      | key_line (&e.rules) e.kind (&l) && !(l.starts_with "Refreshing ") && !(e.alarms.contains (&l)) = e.alarms.push l
+    replaced e (&old)
   e.frame.push line
   | e.frame.len () > 2000 = unframe e out
   ()
 
--- What names a table's first line whatever state it shows: `gh pr checks` starts with
--- a check's name and a tab, `gh run watch` with a mark and `main CI · 123`.
+-- A table that a later one replaces: counted, its problem lines remembered.
+replaced : &mut Engine -> &[String] -> ()
+replaced e old =
+  e.started := true
+  e.counts.insert Noise::Frame (1 + (e.counts.get (&Noise::Frame)).copied ().unwrap_or 0)
+  mut it = old.iter ()
+  loop
+    Some l = it.next () else break
+    | key_line (&e.rules) e.kind l && !(l.starts_with "Refreshing ") && !(e.alarms.contains l) = e.alarms.push (l.clone ())
+  ()
+
+-- `gh run watch` heads its view with a mark and `main CI · 123`: the name, whatever the
+-- mark. Its last view comes without a banner, so the heading is what tells it apart.
 heading : &str -> &str
 heading line =
-  | line.split_once '\t' is Some (name, _)                = name
   | line.contains " · " && line.split_once ' ' is Some (_, name) = name.trim_end ()
-  | _                                                     = ""
+  | _                                                            = ""
+
+-- `gh pr checks` prints its last table right after the last refresh, up to two times and
+-- with no banner either, and sorts by state, so any row can come first. When the rows
+-- fall apart into equal parts about the same checks (name and link), the last part is
+-- that table. Anything else is printed whole.
+last_table : Vec String -> Vec String
+last_table frame =
+  rows  = (frame.iter ().filter (\l -> l.contains '\t')).cloned ().collect () : Vec String
+  names = \part : &[String] -> sorted ((part.iter ().map (\l -> check l)).collect ())
+  n     = rows.len ()
+  size  = (1..n / 2 + 1).find (\s -> n.is_multiple_of (*s) && (rows.chunks (*s)).all (\c -> names c == names (&rows[0..*s])))
+  | size is Some s = rows[n - s..n].to_vec ()
+  | _              = frame
+
+sorted : Vec (String, String) -> Vec (String, String)
+sorted v =
+  mut out = v
+  out.sort ()
+  out
+
+-- What a row of `gh pr checks` is about: the check's name and its link.
+check : &str -> (String, String)
+check line =
+  cells = (line.split '\t').collect () : Vec (&str)
+  link  = (cells.get 3).copied ().unwrap_or ""
+  (cells[0].to_string (), link.to_string ())
 
 unframe : &mut Engine -> &mut String -> ()
 unframe e out =
-  frame  = std::mem::take (&mut e.frame)
+  whole = std::mem::take (&mut e.frame)
+  frame = last_table (whole.clone ())
+  | frame.len () < whole.len () = replaced e (&whole)
   alarms = std::mem::take (&mut e.alarms)
   mut it = alarms.iter ()
   loop
@@ -489,3 +522,13 @@ test "a watched table is printed once, in its last state, after a problem it dro
   out    = filtered Kind::Watch (&"{one}{one}{last}")
   want   = "lint\tfail\t3s\thttps://x/2\n{last}[vrun] left out: 2 earlier refreshes. Raw output (10 lines): /raw\n"
   assert_eq! \-> out \-> want
+
+test "a watched table keeps every row, in whatever order the last one comes"
+  banner = "Refreshing checks status every 10 seconds. Press Ctrl+C to quit.\n"
+  last   = "a\tpass\t1m\tx/1\nb\tpass\t4s\tx/2\nb\tpass\t4s\tx/3\n"
+  out    = filtered Kind::Watch (&"{banner}\nb\tpending\t0\tx/3\na\tpass\t1m\tx/1\nb\tpass\t4s\tx/2\n{last}")
+  want   = "{last}[vrun] left out: 1 earlier refresh. Raw output (8 lines): /raw\n"
+  assert_eq! \-> out \-> want
+  -- Not two halves of the same checks: all of it.
+  odd = "{banner}\na\tpass\t1m\tx/1\na\tpass\t4s\tx/2\n"
+  assert_eq! \-> filtered Kind::Watch (&odd) \-> odd
