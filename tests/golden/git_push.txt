@@ -1,0 +1,4 @@
+To /tmp/vrun-demo/remote.git
+ * [new branch]      main -> main
+branch 'main' set up to track 'origin/main'.
+[vrun] left out: 6 progress lines. Raw output (9 lines): /raw

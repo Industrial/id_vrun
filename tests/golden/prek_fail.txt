@@ -1,0 +1,6 @@
+strict check.............................................................Failed
+- hook id: bad
+- exit code: 1
+
+  src/lib.rs:3: bad thing
+[vrun] left out: 14 passes, 1 skipped hook. Raw output (20 lines): /raw

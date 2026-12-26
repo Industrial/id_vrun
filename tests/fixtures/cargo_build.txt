@@ -1,0 +1,18 @@
+    Updating crates.io index
+     Locking 14 packages to latest compatible versions
+   Compiling proc-macro2 v1.0.112
+   Compiling quote v1.0.47
+   Compiling unicode-ident v1.0.27
+   Compiling memchr v2.8.4
+   Compiling serde_core v1.0.230
+   Compiling regex-syntax v0.8.12
+   Compiling thiserror v2.0.24
+   Compiling serde v1.0.230
+   Compiling aho-corasick v1.1.5
+   Compiling regex-automata v0.4.19
+   Compiling syn v3.0.10
+   Compiling serde_derive v1.0.230
+   Compiling thiserror-impl v2.0.24
+   Compiling regex v1.13.2
+   Compiling demo v0.1.0 (/tmp/vrun-demo/app)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 3.51s

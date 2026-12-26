@@ -1,0 +1,3 @@
+From /tmp/vrun-demo/remote
+   0aa1307..441bd0a  main       -> origin/main
+[vrun] left out: 4 progress lines. Raw output (6 lines): /raw

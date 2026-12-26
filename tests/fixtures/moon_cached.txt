@@ -1,0 +1,368 @@
+app:test | warning: function `never_called` is never used
+app:test |  --> src/lib.rs:8:4
+app:test |   |
+app:test | 8 | fn never_called() {}
+app:test |   |    ^^^^^^^^^^^^
+app:test |   |
+app:test |   = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+app:test | 
+app:test | warning: `demo` (lib) generated 1 warning
+app:test |    Compiling demo v0.1.0 (/tmp/vrun-demo/app)
+app:test |     Finished `test` profile [unoptimized + debuginfo] target(s) in 0.46s
+app:test |      Running tests/api.rs (target/debug/deps/api-31a914239ef8e0fd)
+app:test | running 1 test
+app:test | test adds ... ok
+app:test | 
+app:test | test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+▮▮▮▮ app:test (cached, 853aa73f)
+▮▮▮▮ app:fmt (9eb34720)
+ app:fmt | Diff in /tmp/vrun-demo/app/src/lib.rs:4:
+ app:fmt |  /// ```
+ app:fmt |  /// assert_eq!(demo::add(1, 2), 3);
+ app:fmt |  /// ```
+ app:fmt | [31m-#[allow(dead_code)] fn unused_ok() {}
+ app:fmt | (B[m[32m+#[allow(dead_code)]
+ app:fmt | (B[m[32m+fn unused_ok() {}
+ app:fmt | (B[m fn never_called() {}
+ app:fmt | [31m-pub fn add(a: i32, b: i32) -> i32 { a + b }
+ app:fmt | (B[m[32m+pub fn add(a: i32, b: i32) -> i32 {
+ app:fmt | (B[m[32m+    a + b
+ app:fmt | (B[m[32m+}
+ app:fmt | (B[m #[derive(Debug, thiserror::Error)]
+ app:fmt |  #[error("parse error")]
+ app:fmt |  pub struct ParseError;
+ app:fmt | Diff in /tmp/vrun-demo/app/src/lib.rs:13:
+ app:fmt |  #[cfg(test)]
+ app:fmt |  mod tests {
+ app:fmt |      use super::*;
+ app:fmt | [31m-    #[test] fn case_1_returns_error_code() { assert_eq!(add(1, 1), 2); }
+ app:fmt | (B[m[31m-    #[test] fn case_2_returns_error_code() { assert_eq!(add(2, 1), 3); }
+ app:fmt | (B[m[31m-    #[test] fn case_3_returns_error_code() { assert_eq!(add(3, 1), 4); }
+ app:fmt | (B[m[31m-    #[test] fn case_4_returns_error_code() { assert_eq!(add(4, 1), 5); }
+ app:fmt | (B[m[31m-    #[test] fn case_5_returns_error_code() { assert_eq!(add(5, 1), 6); }
+ app:fmt | (B[m[31m-    #[test] fn case_6_returns_error_code() { assert_eq!(add(6, 1), 7); }
+ app:fmt | (B[m[31m-    #[test] fn case_7_returns_error_code() { println!("captured line"); assert_eq!(add(7, 1), 9, "seven is wrong"); }
+ app:fmt | (B[m[31m-    #[test] fn case_8_returns_error_code() { assert_eq!(add(8, 1), 9); }
+ app:fmt | (B[m[31m-    #[test] fn case_9_returns_error_code() { assert_eq!(add(9, 1), 10); }
+ app:fmt | (B[m[31m-    #[test] fn case_10_returns_error_code() { assert_eq!(add(10, 1), 11); }
+ app:fmt | (B[m[31m-    #[test] fn case_11_returns_error_code() { assert_eq!(add(11, 1), 12); }
+ app:fmt | (B[m[31m-    #[test] fn case_12_returns_error_code() { assert_eq!(add(12, 1), 13); }
+ app:fmt | (B[m[31m-    #[test] fn case_13_returns_error_code() { assert_eq!(add(13, 1), 14); }
+ app:fmt | (B[m[31m-    #[test] fn case_14_returns_error_code() { assert_eq!(add(14, 1), 15); }
+ app:fmt | (B[m[31m-    #[test] fn case_15_returns_error_code() { assert_eq!(add(15, 1), 16); }
+ app:fmt | (B[m[31m-    #[test] fn case_16_returns_error_code() { assert_eq!(add(16, 1), 17); }
+ app:fmt | (B[m[31m-    #[test] fn case_17_returns_error_code() { assert_eq!(add(17, 1), 18); }
+ app:fmt | (B[m[31m-    #[test] fn case_18_returns_error_code() { assert_eq!(add(18, 1), 19); }
+ app:fmt | (B[m[31m-    #[test] fn case_19_returns_error_code() { assert_eq!(add(19, 1), 20); }
+ app:fmt | (B[m[31m-    #[test] fn case_20_returns_error_code() { assert_eq!(add(20, 1), 21); }
+ app:fmt | (B[m[31m-    #[test] fn case_21_returns_error_code() { assert_eq!(add(21, 1), 22); }
+ app:fmt | (B[m[31m-    #[test] fn case_22_returns_error_code() { assert_eq!(add(22, 1), 23); }
+ app:fmt | (B[m[31m-    #[test] fn case_23_returns_error_code() { assert_eq!(add(23, 1), 24); }
+ app:fmt | (B[m[31m-    #[test] fn case_24_returns_error_code() { assert_eq!(add(24, 1), 25); }
+ app:fmt | (B[m[31m-    #[test] fn case_25_returns_error_code() { assert_eq!(add(25, 1), 26); }
+ app:fmt | (B[m[31m-    #[test] fn case_26_returns_error_code() { assert_eq!(add(26, 1), 27); }
+ app:fmt | (B[m[31m-    #[test] fn case_27_returns_error_code() { assert_eq!(add(27, 1), 28); }
+ app:fmt | (B[m[31m-    #[test] fn case_28_returns_error_code() { assert_eq!(add(28, 1), 29); }
+ app:fmt | (B[m[31m-    #[test] fn case_29_returns_error_code() { assert_eq!(add(29, 1), 30); }
+ app:fmt | (B[m[31m-    #[test] fn case_30_returns_error_code() { assert_eq!(add(30, 1), 31); }
+ app:fmt | (B[m[31m-    #[test] fn case_31_returns_error_code() { assert_eq!(add(31, 1), 32); }
+ app:fmt | (B[m[31m-    #[test] fn case_32_returns_error_code() { assert_eq!(add(32, 1), 33); }
+ app:fmt | (B[m[31m-    #[test] fn case_33_returns_error_code() { assert_eq!(add(33, 1), 34); }
+ app:fmt | (B[m[31m-    #[test] fn case_34_returns_error_code() { assert_eq!(add(34, 1), 35); }
+ app:fmt | (B[m[31m-    #[test] fn case_35_returns_error_code() { assert_eq!(add(35, 1), 36); }
+ app:fmt | (B[m[31m-    #[test] fn case_36_returns_error_code() { assert_eq!(add(36, 1), 37); }
+ app:fmt | (B[m[31m-    #[test] fn case_37_returns_error_code() { assert_eq!(add(37, 1), 38); }
+ app:fmt | (B[m[31m-    #[test] fn case_38_returns_error_code() { assert_eq!(add(38, 1), 39); }
+ app:fmt | (B[m[31m-    #[test] fn case_39_returns_error_code() { assert_eq!(add(39, 1), 40); }
+ app:fmt | (B[m[31m-    #[test] fn case_40_returns_error_code() { assert_eq!(add(40, 1), 41); }
+ app:fmt | (B[m[31m-    #[test] fn case_41_returns_error_code() { assert_eq!(add(41, 1), 42); }
+ app:fmt | (B[m[31m-    #[test] fn case_42_returns_error_code() { assert_eq!(add(42, 1), 43); }
+ app:fmt | (B[m[31m-    #[test] fn case_43_returns_error_code() { assert_eq!(add(43, 1), 44); }
+ app:fmt | (B[m[31m-    #[test] fn case_44_returns_error_code() { assert_eq!(add(44, 1), 45); }
+ app:fmt | (B[m[31m-    #[test] fn case_45_returns_error_code() { assert_eq!(add(45, 1), 46); }
+ app:fmt | (B[m[31m-    #[test] fn case_46_returns_error_code() { assert_eq!(add(46, 1), 47); }
+ app:fmt | (B[m[31m-    #[test] fn case_47_returns_error_code() { assert_eq!(add(47, 1), 48); }
+ app:fmt | (B[m[31m-    #[test] fn case_48_returns_error_code() { assert_eq!(add(48, 1), 49); }
+ app:fmt | (B[m[31m-    #[test] fn case_49_returns_error_code() { assert_eq!(add(49, 1), 50); }
+ app:fmt | (B[m[31m-    #[test] fn case_50_returns_error_code() { assert_eq!(add(50, 1), 51); }
+ app:fmt | (B[m[31m-    #[test] fn case_51_returns_error_code() { assert_eq!(add(51, 1), 52); }
+ app:fmt | (B[m[31m-    #[test] fn case_52_returns_error_code() { assert_eq!(add(52, 1), 53); }
+ app:fmt | (B[m[31m-    #[test] fn case_53_returns_error_code() { assert_eq!(add(53, 1), 54); }
+ app:fmt | (B[m[31m-    #[test] fn case_54_returns_error_code() { assert_eq!(add(54, 1), 55); }
+ app:fmt | (B[m[31m-    #[test] fn case_55_returns_error_code() { assert_eq!(add(55, 1), 56); }
+ app:fmt | (B[m[31m-    #[test] fn case_56_returns_error_code() { assert_eq!(add(56, 1), 57); }
+ app:fmt | (B[m[31m-    #[test] fn case_57_returns_error_code() { assert_eq!(add(57, 1), 58); }
+ app:fmt | (B[m[31m-    #[test] fn case_58_returns_error_code() { assert_eq!(add(58, 1), 59); }
+ app:fmt | (B[m[31m-    #[test] fn case_59_returns_error_code() { assert_eq!(add(59, 1), 60); }
+ app:fmt | (B[m[31m-    #[test] fn case_60_returns_error_code() { assert_eq!(add(60, 1), 61); }
+ app:fmt | (B[m[31m-    #[test] #[ignore = "needs network"] fn online() {}
+ app:fmt | (B[m[31m-    #[test] #[should_panic(expected = "boom")] fn panics() { panic!("boom") }
+ app:fmt | (B[m[32m+    #[test]
+ app:fmt | (B[m[32m+    fn case_1_returns_error_code() {
+ app:fmt | (B[m[32m+        assert_eq!(add(1, 1), 2);
+ app:fmt | (B[m[32m+    }
+ app:fmt | (B[m[32m+    #[test]
+ app:fmt | (B[m[32m+    fn case_2_returns_error_code() {
+ app:fmt | (B[m[32m+        assert_eq!(add(2, 1), 3);
+ app:fmt | (B[m[32m+    }
+ app:fmt | (B[m[32m+    #[test]
+ app:fmt | (B[m[32m+    fn case_3_returns_error_code() {
+ app:fmt | (B[m[32m+        assert_eq!(add(3, 1), 4);
+ app:fmt | (B[m[32m+    }
+ app:fmt | (B[m[32m+    #[test]
+ app:fmt | (B[m[32m+    fn case_4_returns_error_code() {
+ app:fmt | (B[m[32m+        assert_eq!(add(4, 1), 5);
+ app:fmt | (B[m[32m+    }
+ app:fmt | (B[m[32m+    #[test]
+ app:fmt | (B[m[32m+    fn case_5_returns_error_code() {
+ app:fmt | (B[m[32m+        assert_eq!(add(5, 1), 6);
+ app:fmt | (B[m[32m+    }
+ app:fmt | (B[m[32m+    #[test]
+ app:fmt | (B[m[32m+    fn case_6_returns_error_code() {
+ app:fmt | (B[m[32m+        assert_eq!(add(6, 1), 7);
+ app:fmt | (B[m[32m+    }
+ app:fmt | (B[m[32m+    #[test]
+ app:fmt | (B[m[32m+    fn case_7_returns_error_code() {
+ app:fmt | (B[m[32m+        println!("captured line");
+ app:fmt | (B[m[32m+        assert_eq!(add(7, 1), 9, "seven is wrong");
+ app:fmt | (B[m[32m+    }
+ app:fmt | (B[m[32m+    #[test]
+ app:fmt | (B[m[32m+    fn case_8_returns_error_code() {
+ app:fmt | (B[m[32m+        assert_eq!(add(8, 1), 9);
+ app:fmt | (B[m[32m+    }
+ app:fmt | (B[m[32m+    #[test]
+ app:fmt | (B[m[32m+    fn case_9_returns_error_code() {
+ app:fmt | (B[m[32m+        assert_eq!(add(9, 1), 10);
+ app:fmt | (B[m[32m+    }
+ app:fmt | (B[m[32m+    #[test]
+ app:fmt | (B[m[32m+    fn case_10_returns_error_code() {
+ app:fmt | (B[m[32m+        assert_eq!(add(10, 1), 11);
+ app:fmt | (B[m[32m+    }
+ app:fmt | (B[m[32m+    #[test]
+ app:fmt | (B[m[32m+    fn case_11_returns_error_code() {
+ app:fmt | (B[m[32m+        assert_eq!(add(11, 1), 12);
+ app:fmt | (B[m[32m+    }
+ app:fmt | (B[m[32m+    #[test]
+ app:fmt | (B[m[32m+    fn case_12_returns_error_code() {
+ app:fmt | (B[m[32m+        assert_eq!(add(12, 1), 13);
+ app:fmt | (B[m[32m+    }
+ app:fmt | (B[m[32m+    #[test]
+ app:fmt | (B[m[32m+    fn case_13_returns_error_code() {
+ app:fmt | (B[m[32m+        assert_eq!(add(13, 1), 14);
+ app:fmt | (B[m[32m+    }
+ app:fmt | (B[m[32m+    #[test]
+ app:fmt | (B[m[32m+    fn case_14_returns_error_code() {
+ app:fmt | (B[m[32m+        assert_eq!(add(14, 1), 15);
+ app:fmt | (B[m[32m+    }
+ app:fmt | (B[m[32m+    #[test]
+ app:fmt | (B[m[32m+    fn case_15_returns_error_code() {
+ app:fmt | (B[m[32m+        assert_eq!(add(15, 1), 16);
+ app:fmt | (B[m[32m+    }
+ app:fmt | (B[m[32m+    #[test]
+ app:fmt | (B[m[32m+    fn case_16_returns_error_code() {
+ app:fmt | (B[m[32m+        assert_eq!(add(16, 1), 17);
+ app:fmt | (B[m[32m+    }
+ app:fmt | (B[m[32m+    #[test]
+ app:fmt | (B[m[32m+    fn case_17_returns_error_code() {
+ app:fmt | (B[m[32m+        assert_eq!(add(17, 1), 18);
+ app:fmt | (B[m[32m+    }
+ app:fmt | (B[m[32m+    #[test]
+ app:fmt | (B[m[32m+    fn case_18_returns_error_code() {
+ app:fmt | (B[m[32m+        assert_eq!(add(18, 1), 19);
+ app:fmt | (B[m[32m+    }
+ app:fmt | (B[m[32m+    #[test]
+ app:fmt | (B[m[32m+    fn case_19_returns_error_code() {
+ app:fmt | (B[m[32m+        assert_eq!(add(19, 1), 20);
+ app:fmt | (B[m[32m+    }
+ app:fmt | (B[m[32m+    #[test]
+ app:fmt | (B[m[32m+    fn case_20_returns_error_code() {
+ app:fmt | (B[m[32m+        assert_eq!(add(20, 1), 21);
+ app:fmt | (B[m[32m+    }
+ app:fmt | (B[m[32m+    #[test]
+ app:fmt | (B[m[32m+    fn case_21_returns_error_code() {
+ app:fmt | (B[m[32m+        assert_eq!(add(21, 1), 22);
+ app:fmt | (B[m[32m+    }
+ app:fmt | (B[m[32m+    #[test]
+ app:fmt | (B[m[32m+    fn case_22_returns_error_code() {
+ app:fmt | (B[m[32m+        assert_eq!(add(22, 1), 23);
+ app:fmt | (B[m[32m+    }
+ app:fmt | (B[m[32m+    #[test]
+ app:fmt | (B[m[32m+    fn case_23_returns_error_code() {
+ app:fmt | (B[m[32m+        assert_eq!(add(23, 1), 24);
+ app:fmt | (B[m[32m+    }
+ app:fmt | (B[m[32m+    #[test]
+ app:fmt | (B[m[32m+    fn case_24_returns_error_code() {
+ app:fmt | (B[m[32m+        assert_eq!(add(24, 1), 25);
+ app:fmt | (B[m[32m+    }
+ app:fmt | (B[m[32m+    #[test]
+ app:fmt | (B[m[32m+    fn case_25_returns_error_code() {
+ app:fmt | (B[m[32m+        assert_eq!(add(25, 1), 26);
+ app:fmt | (B[m[32m+    }
+ app:fmt | (B[m[32m+    #[test]
+ app:fmt | (B[m[32m+    fn case_26_returns_error_code() {
+ app:fmt | (B[m[32m+        assert_eq!(add(26, 1), 27);
+ app:fmt | (B[m[32m+    }
+ app:fmt | (B[m[32m+    #[test]
+ app:fmt | (B[m[32m+    fn case_27_returns_error_code() {
+ app:fmt | (B[m[32m+        assert_eq!(add(27, 1), 28);
+ app:fmt | (B[m[32m+    }
+ app:fmt | (B[m[32m+    #[test]
+ app:fmt | (B[m[32m+    fn case_28_returns_error_code() {
+ app:fmt | (B[m[32m+        assert_eq!(add(28, 1), 29);
+ app:fmt | (B[m[32m+    }
+ app:fmt | (B[m[32m+    #[test]
+ app:fmt | (B[m[32m+    fn case_29_returns_error_code() {
+ app:fmt | (B[m[32m+        assert_eq!(add(29, 1), 30);
+ app:fmt | (B[m[32m+    }
+ app:fmt | (B[m[32m+    #[test]
+ app:fmt | (B[m[32m+    fn case_30_returns_error_code() {
+ app:fmt | (B[m[32m+        assert_eq!(add(30, 1), 31);
+ app:fmt | (B[m[32m+    }
+ app:fmt | (B[m[32m+    #[test]
+ app:fmt | (B[m[32m+    fn case_31_returns_error_code() {
+ app:fmt | (B[m[32m+        assert_eq!(add(31, 1), 32);
+ app:fmt | (B[m[32m+    }
+ app:fmt | (B[m[32m+    #[test]
+ app:fmt | (B[m[32m+    fn case_32_returns_error_code() {
+ app:fmt | (B[m[32m+        assert_eq!(add(32, 1), 33);
+ app:fmt | (B[m[32m+    }
+ app:fmt | (B[m[32m+    #[test]
+ app:fmt | (B[m[32m+    fn case_33_returns_error_code() {
+ app:fmt | (B[m[32m+        assert_eq!(add(33, 1), 34);
+ app:fmt | (B[m[32m+    }
+ app:fmt | (B[m[32m+    #[test]
+ app:fmt | (B[m[32m+    fn case_34_returns_error_code() {
+ app:fmt | (B[m[32m+        assert_eq!(add(34, 1), 35);
+ app:fmt | (B[m[32m+    }
+ app:fmt | (B[m[32m+    #[test]
+ app:fmt | (B[m[32m+    fn case_35_returns_error_code() {
+ app:fmt | (B[m[32m+        assert_eq!(add(35, 1), 36);
+ app:fmt | (B[m[32m+    }
+ app:fmt | (B[m[32m+    #[test]
+ app:fmt | (B[m[32m+    fn case_36_returns_error_code() {
+ app:fmt | (B[m[32m+        assert_eq!(add(36, 1), 37);
+ app:fmt | (B[m[32m+    }
+ app:fmt | (B[m[32m+    #[test]
+ app:fmt | (B[m[32m+    fn case_37_returns_error_code() {
+ app:fmt | (B[m[32m+        assert_eq!(add(37, 1), 38);
+ app:fmt | (B[m[32m+    }
+ app:fmt | (B[m[32m+    #[test]
+ app:fmt | (B[m[32m+    fn case_38_returns_error_code() {
+ app:fmt | (B[m[32m+        assert_eq!(add(38, 1), 39);
+ app:fmt | (B[m[32m+    }
+ app:fmt | (B[m[32m+    #[test]
+ app:fmt | (B[m[32m+    fn case_39_returns_error_code() {
+ app:fmt | (B[m[32m+        assert_eq!(add(39, 1), 40);
+ app:fmt | (B[m[32m+    }
+ app:fmt | (B[m[32m+    #[test]
+ app:fmt | (B[m[32m+    fn case_40_returns_error_code() {
+ app:fmt | (B[m[32m+        assert_eq!(add(40, 1), 41);
+ app:fmt | (B[m[32m+    }
+ app:fmt | (B[m[32m+    #[test]
+ app:fmt | (B[m[32m+    fn case_41_returns_error_code() {
+ app:fmt | (B[m[32m+        assert_eq!(add(41, 1), 42);
+ app:fmt | (B[m[32m+    }
+ app:fmt | (B[m[32m+    #[test]
+ app:fmt | (B[m[32m+    fn case_42_returns_error_code() {
+ app:fmt | (B[m[32m+        assert_eq!(add(42, 1), 43);
+ app:fmt | (B[m[32m+    }
+ app:fmt | (B[m[32m+    #[test]
+ app:fmt | (B[m[32m+    fn case_43_returns_error_code() {
+ app:fmt | (B[m[32m+        assert_eq!(add(43, 1), 44);
+ app:fmt | (B[m[32m+    }
+ app:fmt | (B[m[32m+    #[test]
+ app:fmt | (B[m[32m+    fn case_44_returns_error_code() {
+ app:fmt | (B[m[32m+        assert_eq!(add(44, 1), 45);
+ app:fmt | (B[m[32m+    }
+ app:fmt | (B[m[32m+    #[test]
+ app:fmt | (B[m[32m+    fn case_45_returns_error_code() {
+ app:fmt | (B[m[32m+        assert_eq!(add(45, 1), 46);
+ app:fmt | (B[m[32m+    }
+ app:fmt | (B[m[32m+    #[test]
+ app:fmt | (B[m[32m+    fn case_46_returns_error_code() {
+ app:fmt | (B[m[32m+        assert_eq!(add(46, 1), 47);
+ app:fmt | (B[m[32m+    }
+ app:fmt | (B[m[32m+    #[test]
+ app:fmt | (B[m[32m+    fn case_47_returns_error_code() {
+ app:fmt | (B[m[32m+        assert_eq!(add(47, 1), 48);
+ app:fmt | (B[m[32m+    }
+ app:fmt | (B[m[32m+    #[test]
+ app:fmt | (B[m[32m+    fn case_48_returns_error_code() {
+ app:fmt | (B[m[32m+        assert_eq!(add(48, 1), 49);
+ app:fmt | (B[m[32m+    }
+ app:fmt | (B[m[32m+    #[test]
+ app:fmt | (B[m[32m+    fn case_49_returns_error_code() {
+ app:fmt | (B[m[32m+        assert_eq!(add(49, 1), 50);
+ app:fmt | (B[m[32m+    }
+ app:fmt | (B[m[32m+    #[test]
+ app:fmt | (B[m[32m+    fn case_50_returns_error_code() {
+ app:fmt | (B[m[32m+        assert_eq!(add(50, 1), 51);
+ app:fmt | (B[m[32m+    }
+ app:fmt | (B[m[32m+    #[test]
+ app:fmt | (B[m[32m+    fn case_51_returns_error_code() {
+ app:fmt | (B[m[32m+        assert_eq!(add(51, 1), 52);
+ app:fmt | (B[m[32m+    }
+ app:fmt | (B[m[32m+    #[test]
+ app:fmt | (B[m[32m+    fn case_52_returns_error_code() {
+ app:fmt | (B[m[32m+        assert_eq!(add(52, 1), 53);
+ app:fmt | (B[m[32m+    }
+ app:fmt | (B[m[32m+    #[test]
+ app:fmt | (B[m[32m+    fn case_53_returns_error_code() {
+ app:fmt | (B[m[32m+        assert_eq!(add(53, 1), 54);
+ app:fmt | (B[m[32m+    }
+ app:fmt | (B[m[32m+    #[test]
+ app:fmt | (B[m[32m+    fn case_54_returns_error_code() {
+ app:fmt | (B[m[32m+        assert_eq!(add(54, 1), 55);
+ app:fmt | (B[m[32m+    }
+ app:fmt | (B[m[32m+    #[test]
+ app:fmt | (B[m[32m+    fn case_55_returns_error_code() {
+ app:fmt | (B[m[32m+        assert_eq!(add(55, 1), 56);
+ app:fmt | (B[m[32m+    }
+ app:fmt | (B[m[32m+    #[test]
+ app:fmt | (B[m[32m+    fn case_56_returns_error_code() {
+ app:fmt | (B[m[32m+        assert_eq!(add(56, 1), 57);
+ app:fmt | (B[m[32m+    }
+ app:fmt | (B[m[32m+    #[test]
+ app:fmt | (B[m[32m+    fn case_57_returns_error_code() {
+ app:fmt | (B[m[32m+        assert_eq!(add(57, 1), 58);
+ app:fmt | (B[m[32m+    }
+ app:fmt | (B[m[32m+    #[test]
+ app:fmt | (B[m[32m+    fn case_58_returns_error_code() {
+ app:fmt | (B[m[32m+        assert_eq!(add(58, 1), 59);
+ app:fmt | (B[m[32m+    }
+ app:fmt | (B[m[32m+    #[test]
+ app:fmt | (B[m[32m+    fn case_59_returns_error_code() {
+ app:fmt | (B[m[32m+        assert_eq!(add(59, 1), 60);
+ app:fmt | (B[m[32m+    }
+ app:fmt | (B[m[32m+    #[test]
+ app:fmt | (B[m[32m+    fn case_60_returns_error_code() {
+ app:fmt | (B[m[32m+        assert_eq!(add(60, 1), 61);
+ app:fmt | (B[m[32m+    }
+ app:fmt | (B[m[32m+    #[test]
+ app:fmt | (B[m[32m+    #[ignore = "needs network"]
+ app:fmt | (B[m[32m+    fn online() {}
+ app:fmt | (B[m[32m+    #[test]
+ app:fmt | (B[m[32m+    #[should_panic(expected = "boom")]
+ app:fmt | (B[m[32m+    fn panics() {
+ app:fmt | (B[m[32m+        panic!("boom")
+ app:fmt | (B[m[32m+    }
+ app:fmt | (B[m }
+ app:fmt |  
+ app:fmt | Diff in /tmp/vrun-demo/app/src/main.rs:1:
+ app:fmt | [31m-fn main() { println!("{}", demo::add(1, 2)); }
+ app:fmt | (B[m[32m+fn main() {
+ app:fmt | (B[m[32m+    println!("{}", demo::add(1, 2));
+ app:fmt | (B[m[32m+}
+ app:fmt | (B[m 
+ app:fmt | Diff in /tmp/vrun-demo/app/tests/api.rs:1:
+ app:fmt | [31m-#[test] fn adds() { assert_eq!(demo::add(2, 2), 4); }
+ app:fmt | (B[m[32m+#[test]
+ app:fmt | (B[m[32m+fn adds() {
+ app:fmt | (B[m[32m+    assert_eq!(demo::add(2, 2), 4);
+ app:fmt | (B[m[32m+}
+ app:fmt | (B[m 
+▮▮▮▮ app:fmt (37ms, 9eb34720)
+
+Tasks: 2 completed (1 cached)
+ Time: 71ms
+

@@ -1,0 +1,67 @@
+-- Real outputs (tests/fixtures, made by tests/fixtures.sh from a demo project)
+-- through each filter, against the files in tests/golden. VRUN_BLESS=1 rewrites them.
+
+import std::collections::BTreeSet
+import std::path::{Path, PathBuf}
+
+import id_vrun::engine::filtered
+import id_vrun::noise::{Kind, key_line, noise, plain, rules}
+
+at : &str -> PathBuf
+at rel = (Path::new (env! \-> "CARGO_MANIFEST_DIR")).join rel
+
+kind_for : &str -> Kind
+kind_for name =
+  | name.starts_with "cargo_"                                                                         = Kind::Cargo
+  | name.starts_with "git_status"                                                                     = Kind::Status
+  | name.starts_with "git_log" || name.starts_with "git_show" || name.starts_with "git_diff"          = Kind::Text
+  | name.starts_with "gh_"                                                                            = Kind::Watch
+  | _                                                                                                 = Kind::Tools
+
+fixtures : Vec (String, String)
+fixtures =
+  dir     = (std::fs::read_dir (at "tests/fixtures")).expect "tests/fixtures"
+  mut out = Vec::new () : Vec (String, String)
+  mut it = dir.filter_map (\e -> e.ok ())
+  loop
+    Some e = it.next () else break
+    name = e.file_name ().to_string_lossy ().into_owned ()
+    text = (std::fs::read_to_string (e.path ())).expect "a UTF-8 fixture"
+    out.push (name, text)
+  out.sort ()
+  out
+
+test "every fixture gives its golden output"
+  bless = (std::env::var_os "VRUN_BLESS").is_some ()
+  all   = fixtures ()
+  assert! \-> all.len () > 20
+  mut it = all.iter ()
+  loop
+    Some (name, text) = it.next () else break
+    got  = filtered (kind_for name) text
+    path = (at "tests/golden").join name
+    | bless = (std::fs::write (&path) (&got)).expect "written"
+    | _     =
+      want = (std::fs::read_to_string (&path)).unwrap_or_default ()
+      assert_eq! \-> got \-> want \-> "{name}"
+
+test "no fixture loses an error, a warning, a failure or a summary"
+  r = rules ()
+  mut it = (fixtures ()).into_iter ()
+  loop
+    Some (name, text) = it.next () else break
+    kind = kind_for (&name)
+    got  = filtered kind (&text)
+    have = got.lines ().collect () : BTreeSet (&str)
+    mut it1 = text.lines ()
+    loop
+      Some raw = it1.next () else break
+      line = plain (&r) raw
+      | !(line.contains '\r') && key_line (&r) kind (&line) && (noise (&r) kind (&line)).is_none () =
+        assert! \-> have.contains (line.as_str ()) \-> "{name}: {line}"
+
+test "git's authors, dates, subjects and paths are all there"
+  mut it = (fixtures ()).into_iter ()
+  loop
+    Some (name, text) = it.next () else break
+    | kind_for (&name) == Kind::Text = assert_eq! \-> filtered Kind::Text (&text) \-> text \-> "{name}"

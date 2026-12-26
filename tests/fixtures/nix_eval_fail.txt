@@ -1,0 +1,2 @@
+warning: Git tree '/tmp/vrun-demo/fl' is dirty
+error: flake 'git+file:///tmp/vrun-demo/fl' does not provide attribute 'packages.x86_64-linux.nope', 'legacyPackages.x86_64-linux.nope' or 'nope'

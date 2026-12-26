@@ -1,0 +1,34 @@
+FAIL ./demo.assay.nix::addsWrong
+  ~ $: 2 -> 3
+PASS ./demo.assay.nix::claim0
+PASS ./demo.assay.nix::claim1
+PASS ./demo.assay.nix::claim10
+PASS ./demo.assay.nix::claim11
+PASS ./demo.assay.nix::claim12
+PASS ./demo.assay.nix::claim13
+PASS ./demo.assay.nix::claim14
+PASS ./demo.assay.nix::claim15
+PASS ./demo.assay.nix::claim16
+PASS ./demo.assay.nix::claim17
+PASS ./demo.assay.nix::claim18
+PASS ./demo.assay.nix::claim19
+PASS ./demo.assay.nix::claim2
+PASS ./demo.assay.nix::claim20
+PASS ./demo.assay.nix::claim21
+PASS ./demo.assay.nix::claim22
+PASS ./demo.assay.nix::claim23
+PASS ./demo.assay.nix::claim24
+PASS ./demo.assay.nix::claim25
+PASS ./demo.assay.nix::claim26
+PASS ./demo.assay.nix::claim27
+PASS ./demo.assay.nix::claim28
+PASS ./demo.assay.nix::claim29
+PASS ./demo.assay.nix::claim3
+PASS ./demo.assay.nix::claim4
+PASS ./demo.assay.nix::claim5
+PASS ./demo.assay.nix::claim6
+PASS ./demo.assay.nix::claim7
+PASS ./demo.assay.nix::claim8
+PASS ./demo.assay.nix::claim9
+
+30/31 passed, 1 failed, 0 errored

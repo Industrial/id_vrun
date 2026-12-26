@@ -1,0 +1,64 @@
+2026-12-26T18:17:06.045685Z DEBUG prek: 0.3.9
+2026-12-26T18:17:06.045731Z DEBUG Args: ["prek", "run", "--all-files"]
+2026-12-26T18:17:06.047263Z DEBUG Git root: /tmp/vrun-demo/app
+2026-12-26T18:17:06.047283Z DEBUG Found workspace root at `/tmp/vrun-demo/app`
+2026-12-26T18:17:06.047333Z DEBUG Config file changed, invalidating cache path=/tmp/vrun-demo/app/.pre-commit-config.yaml
+2026-12-26T18:17:06.047429Z DEBUG Performing fresh workspace discovery
+2026-12-26T18:17:06.047768Z DEBUG opened gitignore file: /home/ada/.config/git/ignore
+2026-12-26T18:17:06.047794Z DEBUG built glob set; 2 literals, 0 basenames, 0 extensions, 0 prefixes, 2 suffixes, 0 required extensions, 0 regexes
+2026-12-26T18:17:06.048031Z DEBUG opened gitignore file: /tmp/vrun-demo/app/.gitignore
+2026-12-26T18:17:06.048059Z DEBUG built glob set; 0 literals, 1 basenames, 0 extensions, 0 prefixes, 0 suffixes, 0 required extensions, 0 regexes
+2026-12-26T18:17:06.048098Z DEBUG opened gitignore file: /tmp/vrun-demo/app/.git/info/exclude
+2026-12-26T18:17:06.048124Z DEBUG Loading project configuration path=.pre-commit-config.yaml
+2026-12-26T18:17:06.048757Z DEBUG ignoring /tmp/vrun-demo/app/.pre-commit-config.yaml: Ignore(IgnoreMatch(Hidden))
+2026-12-26T18:17:06.048771Z DEBUG ignoring /tmp/vrun-demo/app/target: Ignore(IgnoreMatch(Gitignore(Glob { from: Some("/tmp/vrun-demo/app/.gitignore"), original: "target/", actual: "**/target", is_whitelist: false, is_only_dir: true })))
+2026-12-26T18:17:06.048780Z DEBUG ignoring /tmp/vrun-demo/app/.gitignore: Ignore(IgnoreMatch(Hidden))
+2026-12-26T18:17:06.048786Z DEBUG ignoring /tmp/vrun-demo/app/.git: Ignore(IgnoreMatch(Hidden))
+2026-12-26T18:17:06.050455Z DEBUG Acquired lock resource="store"
+2026-12-26T18:17:06.050632Z DEBUG Hooks going to run: ["h1", "h2", "h3", "h4", "h5", "h6", "h7", "h8", "h9", "h10", "h11", "h12", "h13", "h14", "py"]
+2026-12-26T18:17:06.050753Z DEBUG Hook `h1` does not need installation
+2026-12-26T18:17:06.050765Z DEBUG Hook `h2` does not need installation
+2026-12-26T18:17:06.050772Z DEBUG Hook `h3` does not need installation
+2026-12-26T18:17:06.050778Z DEBUG Hook `h4` does not need installation
+2026-12-26T18:17:06.050785Z DEBUG Hook `h5` does not need installation
+2026-12-26T18:17:06.050792Z DEBUG Hook `h6` does not need installation
+2026-12-26T18:17:06.050799Z DEBUG Hook `h7` does not need installation
+2026-12-26T18:17:06.050805Z DEBUG Hook `h8` does not need installation
+2026-12-26T18:17:06.050812Z DEBUG Hook `h9` does not need installation
+2026-12-26T18:17:06.050819Z DEBUG Hook `h10` does not need installation
+2026-12-26T18:17:06.050825Z DEBUG Hook `h11` does not need installation
+2026-12-26T18:17:06.050832Z DEBUG Hook `h12` does not need installation
+2026-12-26T18:17:06.050839Z DEBUG Hook `h13` does not need installation
+2026-12-26T18:17:06.050845Z DEBUG Hook `h14` does not need installation
+2026-12-26T18:17:06.050852Z DEBUG Hook `py` does not need installation
+2026-12-26T18:17:06.051987Z DEBUG All files in the workspace: 7
+2026-12-26T18:17:06.053169Z DEBUG Running priority group with priority 0 with concurrency 32: ["h1"]
+check number 1...........................................................Passed
+2026-12-26T18:17:06.055796Z DEBUG Running priority group with priority 1 with concurrency 32: ["h2"]
+check number 2...........................................................Passed
+2026-12-26T18:17:06.057552Z DEBUG Running priority group with priority 2 with concurrency 32: ["h3"]
+check number 3...........................................................Passed
+2026-12-26T18:17:06.059266Z DEBUG Running priority group with priority 3 with concurrency 32: ["h4"]
+check number 4...........................................................Passed
+2026-12-26T18:17:06.060979Z DEBUG Running priority group with priority 4 with concurrency 32: ["h5"]
+check number 5...........................................................Passed
+2026-12-26T18:17:06.062913Z DEBUG Running priority group with priority 5 with concurrency 32: ["h6"]
+check number 6...........................................................Passed
+2026-12-26T18:17:06.064701Z DEBUG Running priority group with priority 6 with concurrency 32: ["h7"]
+check number 7...........................................................Passed
+2026-12-26T18:17:06.066597Z DEBUG Running priority group with priority 7 with concurrency 32: ["h8"]
+check number 8...........................................................Passed
+2026-12-26T18:17:06.068450Z DEBUG Running priority group with priority 8 with concurrency 32: ["h9"]
+check number 9...........................................................Passed
+2026-12-26T18:17:06.070256Z DEBUG Running priority group with priority 9 with concurrency 32: ["h10"]
+check number 10..........................................................Passed
+2026-12-26T18:17:06.072014Z DEBUG Running priority group with priority 10 with concurrency 32: ["h11"]
+check number 11..........................................................Passed
+2026-12-26T18:17:06.073836Z DEBUG Running priority group with priority 11 with concurrency 32: ["h12"]
+check number 12..........................................................Passed
+2026-12-26T18:17:06.075718Z DEBUG Running priority group with priority 12 with concurrency 32: ["h13"]
+check number 13..........................................................Passed
+2026-12-26T18:17:06.077823Z DEBUG Running priority group with priority 13 with concurrency 32: ["h14"]
+check number 14..........................................................Passed
+2026-12-26T18:17:06.079955Z DEBUG Running priority group with priority 14 with concurrency 32: ["py"]
+python only..........................................(no files to check)Skipped

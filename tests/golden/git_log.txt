@@ -1,0 +1,85 @@
+commit 0aa13075ee569493013b85ff4aef414351bd9504
+Author: Ada Example <ada@example.org>
+Date:   Sat Dec 26 19:17:05 2026 +0100
+
+    chore: note 12
+
+commit 4aa09ede6851d8737e7c87385efa3befc0537ed2
+Author: Ada Example <ada@example.org>
+Date:   Sat Dec 26 19:17:05 2026 +0100
+
+    chore: note 11
+
+commit a82b1df22e9fec44c640bcb988328ba8e5bc5598
+Author: Ada Example <ada@example.org>
+Date:   Sat Dec 26 19:17:05 2026 +0100
+
+    chore: note 10
+
+commit 5b23a562ce12bdea811d10db8b628556f8e0daa2
+Author: Ada Example <ada@example.org>
+Date:   Sat Dec 26 19:17:05 2026 +0100
+
+    chore: note 9
+
+commit 01e46a2621938c88f83e3772f6a1cc3483bbbccb
+Author: Ada Example <ada@example.org>
+Date:   Sat Dec 26 19:17:05 2026 +0100
+
+    chore: note 8
+
+commit 3f2e398d86b2070ce25c1ae067c208448aef2686
+Author: Ada Example <ada@example.org>
+Date:   Sat Dec 26 19:17:05 2026 +0100
+
+    chore: note 7
+
+commit ffd4dc6a2343d30b7cdf46e7d6996050677f326b
+Author: Ada Example <ada@example.org>
+Date:   Sat Dec 26 19:17:05 2026 +0100
+
+    chore: note 6
+
+commit 1b4e16ae06d04cc5f28bbcea32d02f517db6263d
+Author: Ada Example <ada@example.org>
+Date:   Sat Dec 26 19:17:05 2026 +0100
+
+    chore: note 5
+
+commit 5f8a5057fc487b86dc26d84120ae298c4d720ceb
+Author: Ada Example <ada@example.org>
+Date:   Sat Dec 26 19:17:05 2026 +0100
+
+    chore: note 4
+
+commit 48c0105322f47a16df82e066d538ba7d93dd6ce1
+Author: Ada Example <ada@example.org>
+Date:   Sat Dec 26 19:17:05 2026 +0100
+
+    chore: note 3
+
+commit 236b305b57ac91fc98906fe09cf5c0bdc0f08024
+Author: Ada Example <ada@example.org>
+Date:   Sat Dec 26 19:17:05 2026 +0100
+
+    chore: note 2
+
+commit 2149cdc320295405f5b5494747bb83479276a44f
+Author: Ada Example <ada@example.org>
+Date:   Sat Dec 26 19:17:05 2026 +0100
+
+    chore: note 1
+
+commit ebe322a5c2925972dede5398baabb2633ecfe7a1
+Author: Ada Example <ada@example.org>
+Date:   Sat Dec 26 19:17:05 2026 +0100
+
+    fix: seven, really
+    
+    A body line that explains why.
+
+commit 8aaa767c667878d5d09b5c8f1f721cdf48ee5a7c
+Author: Ada Example <ada@example.org>
+Date:   Sat Dec 26 19:17:04 2026 +0100
+
+    feat: demo crate

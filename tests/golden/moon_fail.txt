@@ -1,0 +1,9 @@
+▮▮▮▮ app:bad (fd4a4f1b)
+src/x.rs:1: broken
+
+task_runner::run_failed
+
+  × Task app:bad failed to run.
+  ╰─▶ Process echo failed: exit code 3
+
+▮▮▮▮ app:bad (4ms, fd4a4f1b)

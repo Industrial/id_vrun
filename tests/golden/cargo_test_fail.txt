@@ -1,0 +1,35 @@
+warning: function `never_called` is never used
+ --> src/lib.rs:8:4
+  |
+8 | fn never_called() {}
+  |    ^^^^^^^^^^^^
+  |
+  = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: `demo` (lib) generated 1 warning
+warning: `demo` (lib test) generated 1 warning (1 duplicate)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.53s
+     Running unittests src/lib.rs (target/debug/deps/demo-2015871973cd3fa6)
+
+running 62 tests
+test tests::case_7_returns_error_code ... FAILED
+test tests::online ... ignored, needs network
+
+failures:
+
+---- tests::case_7_returns_error_code stdout ----
+captured line
+
+thread 'tests::case_7_returns_error_code' (3757863) panicked at src/lib.rs:22:73:
+assertion `left == right` failed: seven is wrong
+  left: 8
+ right: 9
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+failures:
+    tests::case_7_returns_error_code
+
+test result: FAILED. 60 passed; 1 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+error: test failed, to rerun pass `--lib`
+[vrun] left out: 1 progress line, 60 passes. Raw output (96 lines): /raw

@@ -1,0 +1,241 @@
+-- The binary itself: exit codes, signals, order, the raw file, and the hook's
+-- rewrite run by a real shell.
+
+import std::os::unix::process::ExitStatusExt
+import std::path::PathBuf
+import std::process::{Command, Output, Stdio}
+import std::time::{Duration, Instant}
+
+const VRUN : &str = env! \-> "CARGO_BIN_EXE_vrun"
+
+-- A state directory per test, so that each sees only its own raw files.
+state : &str -> PathBuf
+state tag =
+  dir = (std::env::temp_dir ()).join (format! \-> "vrun-cli-{tag}-{std::process::id ()}")
+  (std::fs::remove_dir_all (&dir)).ok ()
+  dir
+
+command : &str -> &str -> Command
+command tag program =
+  bin      = ((std::path::Path::new VRUN).parent ()).expect "a directory"
+  path     = (std::env::var "PATH").unwrap_or_default ()
+  mut c    = Command::new program
+  c.env "XDG_STATE_HOME" (state tag)
+  c.env "PATH" (format! \-> "{bin.display ()}:{path}")
+  c.stdin (Stdio::null ())
+  c
+
+vrun : &str -> &[&str] -> Output
+vrun tag args =
+  mut c = command tag VRUN
+  c.args args
+  (c.output ()).expect "vrun runs"
+
+bash : &str -> &str -> Output
+bash tag script =
+  mut c = command tag "bash"
+  c.arg "-c"
+  c.arg script
+  (c.output ()).expect "bash runs"
+
+out : &Output -> String
+out o = (String::from_utf8_lossy (&o.stdout)).into_owned ()
+
+raw_files : &str -> Vec PathBuf
+raw_files tag =
+  Ok dir = std::fs::read_dir ((state_dir tag).join "vrun") else return Vec::new ()
+  found = dir.filter_map (\e -> e.ok ())
+  (found.map (\e -> e.path ())).collect ()
+
+state_dir : &str -> PathBuf
+state_dir tag = (std::env::temp_dir ()).join (format! \-> "vrun-cli-{tag}-{std::process::id ()}")
+
+gone : &str -> ()
+gone tag =
+  (std::fs::remove_dir_all (state_dir tag)).ok ()
+  ()
+
+const NOISY : &str = "for i in $(seq 60); do echo \"test case_$i ... ok\"; done; echo 'test bad ... FAILED' >&2; echo tail"
+
+test "every exit code comes back"
+  mut it = [0, 1, 2, 3, 42, 101, 126, 127, 128, 130, 143, 254, 255].iter ()
+  loop
+    Some code = it.next () else break
+    script = "exit {code}"
+    assert_eq! \-> (vrun "codes" (&["-c", &script])).status.code () \-> Some (*code)
+    assert_eq! \-> (vrun "codes" (&["--", "bash", "-c", &script])).status.code () \-> Some (*code)
+    piped = "set -o pipefail; bash -c 'exit {code}' 2>&1 | vrun filter cargo"
+    assert_eq! \-> (bash "codes" (&piped)).status.code () \-> Some (*code)
+  gone "codes"
+
+test "death by signal comes back as death by that signal"
+  mut it = [libc::SIGTERM, libc::SIGKILL, libc::SIGABRT, libc::SIGSEGV, libc::SIGINT].iter ()
+  loop
+    Some n = it.next () else break
+    script = "ulimit -c 0; echo before; kill -{n} $$; sleep 5"
+    o      = vrun "signals" (&["--", "bash", "-c", &script])
+    assert_eq! \-> o.status.signal () \-> Some (*n)
+    assert_eq! \-> out (&o) \-> "before\n"
+    -- In the hook's form the shell reports 128+n, as it does without vrun.
+    piped = "set -o pipefail; bash -c 'ulimit -c 0; kill -{n} $$; sleep 5' 2>&1 | vrun filter cargo; exit $?"
+    assert_eq! \-> (bash "signals" (&piped)).status.code () \-> Some (128 + *n)
+  gone "signals"
+
+test "a command that cannot start gives a shell's codes"
+  assert_eq! \-> (vrun "none" (&["--", "no-such-program-here"])).status.code () \-> Some 127
+  assert_eq! \-> (vrun "none" (&["--", "/dev/null"])).status.code () \-> Some 126
+  assert_eq! \-> (vrun "none" (&[])).status.code () \-> Some 2
+  gone "none"
+
+test "arguments, environment, directory and stdin reach the command as they are"
+  o = vrun "args" (&["--", "printf", "[%s]", "a b", "", "$HOME", "'q'", "é"])
+  assert_eq! \-> out (&o) \-> "[a b][][$HOME]['q'][é]"
+  o = bash "args" "cd / && export X=1 && echo in | vrun -c 'pwd; echo $X; read l; echo $l'"
+  assert_eq! \-> out (&o) \-> "/\n1\nin\n"
+  gone "args"
+
+test "stdout and stderr keep their order"
+  o = vrun "order" (&["-c", "for i in 1 2 3 4; do echo o$i; echo e$i >&2; done"])
+  assert_eq! \-> out (&o) \-> "o1\ne1\no2\ne2\no3\ne3\no4\ne4\n"
+  gone "order"
+
+test "noise goes, the failure stays, and the raw file named has every byte"
+  script = "set -o pipefail; bash -c '{NOISY.replace "'" "'\\''"}' 2>&1 | vrun filter cargo"
+  o     = bash "raw" (&script)
+  text  = out (&o)
+  assert! \-> text.starts_with "test bad ... FAILED\ntail\n[vrun] left out: 60 passes. Raw output (62 lines): " \-> "{text}"
+  files = raw_files "raw"
+  assert_eq! \-> files.len () \-> 1
+  assert! \-> text.trim_end ().ends_with (&files[0].to_string_lossy ().into_owned ())
+  raw = (std::fs::read_to_string (&files[0])).expect "the raw file"
+  assert_eq! \-> raw.lines ().count () \-> 62
+  assert! \-> raw.starts_with "test case_1 ... ok\n" && raw.ends_with "tail\n"
+  gone "raw"
+
+test "nothing left out, nothing kept on disk"
+  assert_eq! \-> out (&vrun "quiet" (&["-c", "echo hello"])) \-> "hello\n"
+  assert_eq! \-> (raw_files "quiet").len () \-> 0
+  gone "quiet"
+
+test "no place for the raw file: no filtering at all"
+  mut c = command "nostate" "bash"
+  c.env "XDG_STATE_HOME" "/dev/null"
+  c.arg "-c"
+  c.arg (format! \-> "({NOISY}) 2>&1 | vrun filter cargo")
+  text = out (&(c.output ()).expect "runs")
+  assert_eq! \-> text.lines ().count () \-> 62
+
+test "SIGTERM reaches the command, and what it said is printed"
+  mut c = command "term" VRUN
+  c.args (&["-c", "trap 'echo cleaning; exit 7' TERM; seq 2000; echo ready; while :; do sleep 0.05; done"])
+  c.stdout (Stdio::piped ())
+  child = (c.spawn ()).expect "spawned"
+  std::thread::sleep (Duration::from_millis 700)
+  kill (child.id ()) libc::SIGTERM
+  o    = (child.wait_with_output ()).expect "ended"
+  text = out (&o)
+  assert_eq! \-> o.status.code () \-> Some 7
+  assert! \-> text.contains "\n2000\nready\n" && text.contains "cleaning\n" \-> "{text}"
+  gone "term"
+
+test "the filter outlives a SIGTERM to the whole group and reports what came"
+  -- What stopping a task does: every process of the pipeline gets the signal.
+  mut c = command "group" "setsid"
+  c.args (&["-w", "bash", "-c", "bash -c 'seq 2000; echo ready; sleep 0.5; kill -TERM 0; sleep 5' 2>&1 | vrun filter text"])
+  o = (c.output ()).expect "runs"
+  assert! \-> (out (&o)).contains "\n2000\nready\n"
+  gone "group"
+
+test "output is not withheld until the end"
+  mut c = command "live" VRUN
+  c.args (&["-c", "echo early; sleep 30"])
+  c.stdout (Stdio::piped ())
+  mut child = (c.spawn ()).expect "spawned"
+  mut line  = String::new ()
+  pipe      = (child.stdout.take ()).expect "piped"
+  since     = Instant::now ()
+  (std::io::BufRead::read_line (&mut std::io::BufReader::new pipe) (&mut line)).expect "a line"
+  assert_eq! \-> line \-> "early\n"
+  assert! \-> since.elapsed () < Duration::from_secs 10
+  kill (child.id ()) libc::SIGTERM
+  (child.wait ()).expect "ended"
+  gone "live"
+
+test "a process left behind with the pipe does not keep us waiting"
+  since = Instant::now ()
+  o     = vrun "left" (&["-c", "sleep 40 & echo done; exit 3"])
+  assert_eq! \-> (o.status.code (), out (&o)) \-> (Some 3, "done\n".to_string ())
+  o = bash "left" "set -o pipefail; bash -c 'sleep 40 & sleep 0.5; echo done; exit 3' 2>&1 | vrun filter cargo"
+  assert_eq! \-> (o.status.code (), out (&o)) \-> (Some 3, "done\n".to_string ())
+  assert! \-> since.elapsed () < Duration::from_secs 30
+  gone "left"
+
+test "the hook: JSON in, JSON out, and silence for anything else"
+  payload = r#"{"tool_name":"Bash","tool_input":{"command":"cd x && cargo test","timeout":9}}"#
+  want    = r#"{"hookSpecificOutput":{"hookEventName":"PreToolUse","updatedInput":{"command":"set -o pipefail; cd x && cargo test 2>&1 | vrun filter cargo","timeout":9}}}"#
+  hook    = \p : &str -> bash "hook" (&format! \-> "printf %s '{p}' | vrun hook pre-tool-use")
+  o       = hook payload
+  assert_eq! \-> o.status.code () \-> Some 0
+  assert_eq! \-> (out (&o)).trim_end () \-> want
+  mut it = ["", "nonsense", r#"{"tool_name":"Read","tool_input":{"command":"cargo test"}}"#, r#"{"tool_name":"Bash","tool_input":{"command":"ls"}}"#].iter ()
+  loop
+    Some p = it.next () else break
+    o = hook p
+    assert_eq! \-> (o.status.code (), out (&o)) \-> (Some 0, String::new ())
+  gone "hook"
+
+test "the rewritten command does what the command did, cd and status included"
+  dir = state "shelldir"
+  (std::fs::create_dir_all (dir.join "a b")).expect "made"
+  script = "cd '{dir.display ()}/a b' && git --version >/dev/null; git status; echo \"code $?\"; pwd"
+  plain  = "cd '{dir.display ()}/a b'; git status; echo \"code $?\"; pwd"
+  assert_eq! \-> id_vrun::hook::rewritten (&script) \-> None
+  new   = (id_vrun::hook::rewritten (&plain)).expect "rewritten"
+  sent  = \s : &str -> bash "shell" (&format! \-> "exec 2>&1; export GIT_DIR=/nonexistent; {s}")
+  was   = sent (&plain)
+  is_   = sent (&new)
+  -- The one difference is stderr's place: the pipe puts it on stdout.
+  assert! \-> (out (&was)).contains "code 128" && (out (&is_)).contains "code 128"
+  assert! \-> (out (&is_)).ends_with (&format! \-> "{dir.display ()}/a b\n")
+  assert! \-> (out (&is_)).contains "fatal: not a git repository"
+  gone "shell"
+  gone "shelldir"
+
+rust """
+  fn kill(pid: u32, signal: i32) {
+      // SAFETY: kill(2) on a child this test started.
+      unsafe { libc::kill(pid as i32, signal) };
+  }
+"""
+
+rust """
+  fn exit_codes() {
+      use proptest::prelude::*;
+      proptest!(ProptestConfig::with_cases(24), |(code in 0..=255i32, lines in 0..200usize)| {
+          let script = format!("seq {lines}; exit {code}");
+          prop_assert_eq!(vrun("prop", &["-c", &script]).status.code(), Some(code));
+      });
+  }
+"""
+
+test "any exit code is preserved, whatever was printed"
+  exit_codes ()
+  gone "prop"
+
+test "VRUN_DISABLED=1 turns it off: the hook is silent and commands run untouched"
+  payload = r#"{"tool_name":"Bash","tool_input":{"command":"git push"}}"#
+  assert! \-> !((out (&bash "off" (&format! \-> "printf %s '{payload}' | vrun hook pre-tool-use"))).is_empty ())
+  o = bash "off" (&format! \-> "export VRUN_DISABLED=1; printf %s '{payload}' | vrun hook pre-tool-use")
+  assert_eq! \-> (o.status.code (), out (&o)) \-> (Some 0, String::new ())
+  -- Untouched: stdout and stderr stay apart, every pass is printed, the status is the command's.
+  mut c = command "off" VRUN
+  c.env "VRUN_DISABLED" "1"
+  c.args (&["-c", &format! \-> "({NOISY}); exit 5"])
+  o = (c.output ()).expect "runs"
+  assert_eq! \-> o.status.code () \-> Some 5
+  assert_eq! \-> (out (&o)).lines ().count () \-> 61
+  assert_eq! \-> String::from_utf8_lossy (&o.stderr) \-> "test bad ... FAILED\n"
+  o = bash "off" (&format! \-> "export VRUN_DISABLED=1; ({NOISY}) 2>&1 | vrun filter cargo")
+  assert_eq! \-> (out (&o)).lines ().count () \-> 62
+  assert_eq! \-> (raw_files "off").len () \-> 0
+  gone "off"

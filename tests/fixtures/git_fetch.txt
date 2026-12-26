@@ -1,0 +1,6 @@
+remote: Enumerating objects: 5, done.        
+remote: Counting objects:  20% (1/5)        remote: Counting objects:  40% (2/5)        remote: Counting objects:  60% (3/5)        remote: Counting objects:  80% (4/5)        remote: Counting objects: 100% (5/5)        remote: Counting objects: 100% (5/5), done.        
+remote: Compressing objects:  50% (1/2)        remote: Compressing objects: 100% (2/2)        remote: Compressing objects: 100% (2/2), done.        
+remote: Total 3 (delta 1), reused 0 (delta 0), pack-reused 0 (from 0)        
+From /tmp/vrun-demo/remote
+   0aa1307..441bd0a  main       -> origin/main

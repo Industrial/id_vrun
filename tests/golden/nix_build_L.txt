@@ -1,0 +1,63 @@
+warning: Git tree '/tmp/vrun-demo/fl' is dirty
+these 30 derivations will be built:
+  /nix/store/06hh5q4w139dsvdsdk9qn10zidha7fa0-pkg18.drv
+  /nix/store/1cm2ygabyp9rdlx8as1xgsjmk3p8n64i-pkg24.drv
+  /nix/store/62mlkrg34nwbj0y5ywv14n1nbcg2z7sv-pkg2.drv
+  /nix/store/6ri9ziahas3ff5h6rhxxw0f5wkg93wp8-pkg6.drv
+  /nix/store/75hd4ydrpkwzcp41jg7ijwq6hk9jwll1-pkg14.drv
+  /nix/store/85737wlal5f59gza0982r2vp3xqvg47h-pkg13.drv
+  /nix/store/871k15zd7qfazkrd57s5g53472qpjm05-pkg27.drv
+  /nix/store/9c469k2r70wzl2a6y8lh2qsdg3j1b0l4-pkg15.drv
+  /nix/store/a25gpj6m3xw3hhdcfa3cllyy7c1dcjq0-pkg4.drv
+  /nix/store/ayfaasrfa89aq23rrr3vwbjyraxal30s-pkg1.drv
+  /nix/store/b1rc695k3pbr5lnjpncwf452x28bksa1-pkg7.drv
+  /nix/store/cv1p47132v38dkpb4w561s2v832jz2dp-pkg26.drv
+  /nix/store/gd3dyfwn1c51l5q3krlpjn75wbhf291x-pkg5.drv
+  /nix/store/hiwjgipmn2xwsn62v532wixhpmwf7zcw-pkg19.drv
+  /nix/store/ij9dx3j3fkzpvfih22qdgql3f9k2a7az-pkg3.drv
+  /nix/store/ixgmim7h4zz76hx03jlfb4chb9nx8n4l-pkg10.drv
+  /nix/store/j3dbm2nx37aj8g26is578z9h1is469wb-pkg21.drv
+  /nix/store/jys6bjbq0rmbnrarhdy4ly0kkpn330rv-pkg17.drv
+  /nix/store/k97xzwr9v1dqcgv49q89n5ppqvm65dy7-pkg25.drv
+  /nix/store/kdg0jjsrgj2vxj1ygz3xmv0jmhswvziy-pkg22.drv
+  /nix/store/l5ywvjbinq1h53s6iaz2lmdkrzpka4z7-pkg0.drv
+  /nix/store/ll6k72vk4z65wg8i3s9bi76xpz29zkrw-pkg16.drv
+  /nix/store/mqxk6s3l4q4ablwh6ssmmlz3ysmax1wr-pkg11.drv
+  /nix/store/n40snn844992s32s2fv6pd8xx14hvpz9-pkg23.drv
+  /nix/store/r3pxb8ak8xvidygrfrn00crkrcv8gdcv-pkg9.drv
+  /nix/store/v7s7r99a2hkxhc8wyqgcf6a3y3vbk2n2-pkg8.drv
+  /nix/store/xidvvi6mmdcpckniy4iag79rw3vbvq93-pkg12.drv
+  /nix/store/xjm45jqg6nw16mlwv4src45ajl71skmk-pkg20.drv
+  /nix/store/xx90fsr5l1dncq15mbvdcqzxf7j82lgi-pkg29.drv
+  /nix/store/z7728fjf8z9vgq2wlbflidhgkxa0rgsw-pkg28.drv
+pkg0> warning: step 0
+pkg1> warning: step 1
+pkg10> warning: step 10
+pkg11> warning: step 11
+pkg12> warning: step 12
+pkg13> warning: step 13
+pkg14> warning: step 14
+pkg15> warning: step 15
+pkg16> warning: step 16
+pkg17> warning: step 17
+pkg18> warning: step 18
+pkg19> warning: step 19
+pkg2> warning: step 2
+pkg20> warning: step 20
+pkg21> warning: step 21
+pkg22> warning: step 22
+pkg23> warning: step 23
+pkg24> warning: step 24
+pkg25> warning: step 25
+pkg26> warning: step 26
+pkg27> warning: step 27
+pkg28> warning: step 28
+pkg29> warning: step 29
+pkg3> warning: step 3
+pkg4> warning: step 4
+pkg5> warning: step 5
+pkg6> warning: step 6
+pkg7> warning: step 7
+pkg8> warning: step 8
+pkg9> warning: step 9
+[vrun] left out: 30 progress lines. Raw output (92 lines): /raw

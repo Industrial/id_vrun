@@ -1,0 +1,22 @@
+diff --git a/src/lib.rs b/src/lib.rs
+index a6950e3..21d6667 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -4,6 +4,8 @@
+ /// ```
+ /// assert_eq!(demo::add(1, 2), 3);
+ /// ```
++#[allow(dead_code)] fn unused_ok() {}
++fn never_called() {}
+ pub fn add(a: i32, b: i32) -> i32 { a + b }
+ #[derive(Debug, thiserror::Error)]
+ #[error("parse error")]
+@@ -17,7 +19,7 @@ mod tests {
+     #[test] fn case_4_returns_error_code() { assert_eq!(add(4, 1), 5); }
+     #[test] fn case_5_returns_error_code() { assert_eq!(add(5, 1), 6); }
+     #[test] fn case_6_returns_error_code() { assert_eq!(add(6, 1), 7); }
+-    #[test] fn case_7_returns_error_code() { assert_eq!(add(7, 1), 8); }
++    #[test] fn case_7_returns_error_code() { println!("captured line"); assert_eq!(add(7, 1), 9, "seven is wrong"); }
+     #[test] fn case_8_returns_error_code() { assert_eq!(add(8, 1), 9); }
+     #[test] fn case_9_returns_error_code() { assert_eq!(add(9, 1), 10); }
+     #[test] fn case_10_returns_error_code() { assert_eq!(add(10, 1), 11); }

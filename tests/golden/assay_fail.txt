@@ -1,0 +1,5 @@
+FAIL ./demo.assay.nix::addsWrong
+  ~ $: 2 -> 3
+
+30/31 passed, 1 failed, 0 errored
+[vrun] left out: 30 passes. Raw output (34 lines): /raw

@@ -1,0 +1,96 @@
+   Compiling demo v0.1.0 (/tmp/vrun-demo/app)
+warning: function `never_called` is never used
+ --> src/lib.rs:8:4
+  |
+8 | fn never_called() {}
+  |    ^^^^^^^^^^^^
+  |
+  = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: `demo` (lib) generated 1 warning
+warning: `demo` (lib test) generated 1 warning (1 duplicate)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.53s
+     Running unittests src/lib.rs (target/debug/deps/demo-2015871973cd3fa6)
+
+running 62 tests
+test tests::case_12_returns_error_code ... ok
+test tests::case_11_returns_error_code ... ok
+test tests::case_10_returns_error_code ... ok
+test tests::case_13_returns_error_code ... ok
+test tests::case_14_returns_error_code ... ok
+test tests::case_15_returns_error_code ... ok
+test tests::case_16_returns_error_code ... ok
+test tests::case_17_returns_error_code ... ok
+test tests::case_18_returns_error_code ... ok
+test tests::case_19_returns_error_code ... ok
+test tests::case_1_returns_error_code ... ok
+test tests::case_20_returns_error_code ... ok
+test tests::case_21_returns_error_code ... ok
+test tests::case_22_returns_error_code ... ok
+test tests::case_23_returns_error_code ... ok
+test tests::case_24_returns_error_code ... ok
+test tests::case_25_returns_error_code ... ok
+test tests::case_26_returns_error_code ... ok
+test tests::case_27_returns_error_code ... ok
+test tests::case_28_returns_error_code ... ok
+test tests::case_29_returns_error_code ... ok
+test tests::case_2_returns_error_code ... ok
+test tests::case_30_returns_error_code ... ok
+test tests::case_31_returns_error_code ... ok
+test tests::case_32_returns_error_code ... ok
+test tests::case_33_returns_error_code ... ok
+test tests::case_34_returns_error_code ... ok
+test tests::case_35_returns_error_code ... ok
+test tests::case_36_returns_error_code ... ok
+test tests::case_37_returns_error_code ... ok
+test tests::case_38_returns_error_code ... ok
+test tests::case_39_returns_error_code ... ok
+test tests::case_3_returns_error_code ... ok
+test tests::case_40_returns_error_code ... ok
+test tests::case_41_returns_error_code ... ok
+test tests::case_42_returns_error_code ... ok
+test tests::case_43_returns_error_code ... ok
+test tests::case_44_returns_error_code ... ok
+test tests::case_45_returns_error_code ... ok
+test tests::case_46_returns_error_code ... ok
+test tests::case_47_returns_error_code ... ok
+test tests::case_49_returns_error_code ... ok
+test tests::case_4_returns_error_code ... ok
+test tests::case_50_returns_error_code ... ok
+test tests::case_51_returns_error_code ... ok
+test tests::case_52_returns_error_code ... ok
+test tests::case_53_returns_error_code ... ok
+test tests::case_54_returns_error_code ... ok
+test tests::case_55_returns_error_code ... ok
+test tests::case_56_returns_error_code ... ok
+test tests::case_57_returns_error_code ... ok
+test tests::case_58_returns_error_code ... ok
+test tests::case_59_returns_error_code ... ok
+test tests::case_5_returns_error_code ... ok
+test tests::case_60_returns_error_code ... ok
+test tests::case_6_returns_error_code ... ok
+test tests::case_7_returns_error_code ... FAILED
+test tests::case_8_returns_error_code ... ok
+test tests::online ... ignored, needs network
+test tests::case_9_returns_error_code ... ok
+test tests::panics - should panic ... ok
+test tests::case_48_returns_error_code ... ok
+
+failures:
+
+---- tests::case_7_returns_error_code stdout ----
+captured line
+
+thread 'tests::case_7_returns_error_code' (3757863) panicked at src/lib.rs:22:73:
+assertion `left == right` failed: seven is wrong
+  left: 8
+ right: 9
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    tests::case_7_returns_error_code
+
+test result: FAILED. 60 passed; 1 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+error: test failed, to rerun pass `--lib`

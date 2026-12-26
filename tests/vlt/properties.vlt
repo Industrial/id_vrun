@@ -1,0 +1,158 @@
+-- What must hold for any output, not only for the ones we have seen.
+
+import proptest::prelude::*
+
+import id_vrun::engine::{CAP, HEAD, KEYS, TAIL, filtered}
+import id_vrun::hook::rewritten
+import id_vrun::noise::Kind
+
+rust """
+  /// Lines an agent must never lose, in the shapes real tools print them.
+  fn news() -> impl Strategy<Value = String> {
+      let word = "[a-z_]{1,12}";
+      prop_oneof![
+          (word, 1..9999u32).prop_map(|(w, n)| format!("error[E{n:04}]: mismatched types in {w}")),
+          (word, 1..9999u32).prop_map(|(w, n)| format!("warning: unused variable: {w} #{n}")),
+          (word, 1..9999u32).prop_map(|(w, n)| format!("test {w}::case_{n} ... FAILED")),
+          (word, 1..9999u32).prop_map(|(w, n)| format!("thread '{w}' panicked at src/{w}.rs:{n}:5:")),
+          (word, 1..9999u32).prop_map(|(w, n)| format!("FAIL {w}{n}")),
+          (word, 1..9999u32).prop_map(|(w, n)| format!("{w}> src/{w}.c:{n}: error: expected ;")),
+          (word, 1..9999u32).prop_map(|(w, n)| format!("app:{w} | fatal: cannot open {w}{n}")),
+          (word, 1..9999u32).prop_map(|(w, n)| format!("{w} {n}................Failed")),
+          (word, 1..9999u32).prop_map(|(w, n)| format!(" ! [rejected]        {w}{n} -> {w} (fetch first)")),
+          (0..99u32, 1..99u32).prop_map(|(p, f)| format!(
+              "test result: FAILED. {p} passed; {f} failed; 0 ignored; 0 measured; 0 filtered out"
+          )),
+      ]
+  }
+
+  fn known_noise() -> impl Strategy<Value = String> {
+      let word = "[a-z_]{1,12}";
+      prop_oneof![
+          (word, 0..99u32).prop_map(|(w, n)| format!("   Compiling {w} v1.0.{n}")),
+          (word, 0..99u32).prop_map(|(w, n)| format!("test {w}::error_{n} ... ok")),
+          (word, 0..99u32).prop_map(|(w, n)| format!("PASS {w}{n}")),
+          (word, 0..99u32).prop_map(|(w, n)| format!("building '/nix/store/{w}-{n}.drv'...")),
+          (word, 0..99u32).prop_map(|(w, n)| format!("{w} {n}................Passed")),
+          Just(String::new()),
+          Just("the very same line, repeated over and over again".to_string()),
+      ]
+  }
+
+  /// Text no pattern knows. Never blank and never twice the same in a row.
+  fn prose() -> impl Strategy<Value = Vec<String>> {
+      prop::collection::vec("[a-z]{1,8}[ -~]{0,40}[a-z]", 0..120).prop_map(|v| {
+          v.into_iter().enumerate().map(|(i, l)| format!("zq{i} {l}")).collect()
+      })
+  }
+
+  fn joined(lines: &[String]) -> String {
+      lines.iter().map(|l| format!("{l}\n")).collect()
+  }
+
+  const KINDS: [Kind; 5] = [Kind::Cargo, Kind::Tools, Kind::Status, Kind::Text, Kind::Watch];
+
+  fn every_error_warning_and_failure_survives() {
+      proptest!(|(
+          lines in prop::collection::vec(prop_oneof![1 => news(), 4 => known_noise()], 0..300),
+          important in prop::collection::vec(news(), 1..20),
+          kind in prop::sample::select(KINDS.to_vec()),
+      )| {
+          let mut all = lines;
+          let step = all.len() / important.len() + 1;
+          for (i, line) in important.iter().enumerate() {
+              let at = (i * step).min(all.len());
+              all.insert(at, line.clone());
+          }
+          let out = filtered(kind, &joined(&all));
+          for line in &important {
+              prop_assert!(out.lines().any(|l| l == line), "{line} is gone from\n{out}");
+          }
+      });
+  }
+
+  fn over_the_cap_the_important_lines_still_survive() {
+      proptest!(|(
+          important in prop::collection::vec(news(), 1..40),
+          filler in 200..2000usize,
+          kind in prop::sample::select(vec![Kind::Cargo, Kind::Tools, Kind::Text]),
+      )| {
+          let mut text = String::new();
+          for line in &important {
+              for i in 0..filler / important.len() + 1 {
+                  text.push_str(&format!("some quite ordinary line of output, number {i}\n"));
+              }
+              text.push_str(&format!("{line}\n"));
+          }
+          let out = filtered(kind, &text);
+          prop_assert!(out.len() < HEAD.max(CAP) + KEYS + TAIL + 1000);
+          for line in &important {
+              prop_assert!(out.lines().any(|l| l == line), "{line} is gone");
+          }
+      });
+  }
+
+  fn output_without_known_noise_is_unchanged() {
+      proptest!(|(
+          lines in prose(),
+          newline in any::<bool>(),
+          kind in prop::sample::select(KINDS.to_vec()),
+      )| {
+          let mut text = joined(&lines);
+          if !newline {
+              text.pop();
+          }
+          prop_assume!(text.len() <= CAP);
+          prop_assert_eq!(filtered(kind, &text), text);
+      });
+  }
+
+  fn a_rewrite_is_the_command_plus_pipes() {
+      proptest!(|(
+          parts in prop::collection::vec(
+              prop_oneof![
+                  Just("cargo test 'a \"b' \\; \"c 'd\""), Just("git status"), Just("cd 'x y'"),
+                  Just("git log --format='%an | %s'"), Just("echo \"done; $?\""), Just("nix build .#x"),
+                  Just("A='1 && 2' cargo build"), Just("ls"), Just("cat x"), Just("a | b"),
+              ], 1..5),
+          glue in prop_oneof![Just(" && "), Just("; "), Just("\n"), Just(" || ")],
+      )| {
+          let command = parts.join(glue);
+          let plain = !command.contains("ls") && !command.contains("cat x") && !command.contains("a | b");
+          match rewritten(&command) {
+              Some(new) => {
+                  prop_assert!(plain);
+                  let mut back = new.strip_prefix("set -o pipefail; ").unwrap().to_string();
+                  for k in KINDS {
+                      let added = format!(" 2>&1 | vrun filter {}", id_vrun::noise::name_of(k));
+                      back = back.replace(&added, "");
+                  }
+                  prop_assert_eq!(back, command);
+              }
+              None => prop_assert!(!plain || !(command.contains("cargo") || command.contains("git ") || command.contains("nix"))),
+          }
+      });
+  }
+
+  fn the_hook_never_panics() {
+      proptest!(|(text in "\\PC{0,80}")| {
+          let _ = rewritten(&text);
+          let _ = rewritten(&format!("cargo test {text}"));
+      });
+  }
+"""
+
+test "property: every error warning and failure survives"
+  every_error_warning_and_failure_survives ()
+
+test "property: over the cap the important lines still survive"
+  over_the_cap_the_important_lines_still_survive ()
+
+test "property: output without known noise is unchanged"
+  output_without_known_noise_is_unchanged ()
+
+test "property: a rewrite is the command plus pipes"
+  a_rewrite_is_the_command_plus_pipes ()
+
+test "property: the hook never panics"
+  the_hook_never_panics ()

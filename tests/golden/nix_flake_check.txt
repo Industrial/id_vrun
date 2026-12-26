@@ -1,0 +1,13 @@
+warning: Git tree '/tmp/vrun-demo/fl' is dirty
+running 32 flake checks...
+good> building good
+bad-check> FAILED one
+error: Cannot build '/nix/store/ay643qpaym3ppk23rgn1ka7xz0z1z4vx-bad-check.drv'.
+       Reason: builder failed with exit code 1.
+       Output paths:
+         /nix/store/m202i63avximz245cv25c7pxm0yzn3j1-bad-check
+       Last 1 log lines:
+       > FAILED one
+       For full logs, run:
+         nix log /nix/store/ay643qpaym3ppk23rgn1ka7xz0z1z4vx-bad-check.drv
+[vrun] left out: 134 progress lines. Raw output (146 lines): /raw

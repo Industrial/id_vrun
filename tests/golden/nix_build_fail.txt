@@ -1,0 +1,17 @@
+warning: Git tree '/tmp/vrun-demo/fl' is dirty
+these 2 derivations will be built:
+  /nix/store/30w3mm2a3bwlmjpx3rs7zfp9h20mix6g-good.drv
+  /nix/store/h3ar1vhnhaxvrgh5igiqvgfw3z1cy3sl-bad.drv
+building '/nix/store/h3ar1vhnhaxvrgh5igiqvgfw3z1cy3sl-bad.drv'...
+building '/nix/store/30w3mm2a3bwlmjpx3rs7zfp9h20mix6g-good.drv'...
+bad> compiling
+bad> src/x.c:3: error: expected ;
+error: Cannot build '/nix/store/h3ar1vhnhaxvrgh5igiqvgfw3z1cy3sl-bad.drv'.
+       Reason: builder failed with exit code 2.
+       Output paths:
+         /nix/store/59g5kiswh0s1542440jd83n0zc60n7k8-bad
+       Last 2 log lines:
+       > compiling
+       > src/x.c:3: error: expected ;
+       For full logs, run:
+         nix log /nix/store/h3ar1vhnhaxvrgh5igiqvgfw3z1cy3sl-bad.drv
