@@ -240,7 +240,7 @@ watch e out raw =
   line   = plain (&e.rules) raw
   banner = line.starts_with "Refreshing " && line.contains "Press Ctrl+C to quit"
   first  = ((e.frame.iter ().filter (\l -> !(l.trim ().is_empty ()))).find (\l -> !(l.starts_with "Refreshing "))).cloned ().unwrap_or_default ()
-  again  = line.contains '\t' && cell (&first) == cell (&line)
+  again  = !(heading (&first)).is_empty () && heading (&first) == heading (&line)
   | (banner || again) && !(first.is_empty ()) =
     old = std::mem::take (&mut e.frame)
     e.started := true
@@ -253,8 +253,13 @@ watch e out raw =
   | e.frame.len () > 2000 = unframe e out
   ()
 
-cell : &str -> &str
-cell line = ((line.split '\t').next ()).unwrap_or ""
+-- What names a table's first line whatever state it shows: `gh pr checks` starts with
+-- a check's name and a tab, `gh run watch` with a mark and `main CI · 123`.
+heading : &str -> &str
+heading line =
+  | line.split_once '\t' is Some (name, _)                = name
+  | line.contains " · " && line.split_once ' ' is Some (_, name) = name.trim_end ()
+  | _                                                     = ""
 
 unframe : &mut Engine -> &mut String -> ()
 unframe e out =
