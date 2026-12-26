@@ -1,0 +1,421 @@
+-- Reading a shell command: its simple commands, which program each one really
+-- runs, and which filter fits. Pure.
+--
+-- `split` is not a shell parser and does not try to be. It accepts one narrow
+-- shape, simple commands joined by `&&`, `||`, `;` or newlines, and answers None
+-- for everything else: pipes, redirects (except a closing `2>&1`), background
+-- jobs, substitutions, here-documents, groups, compound statements, comments,
+-- builtins that change how the rest runs. None means: leave the command alone.
+
+import crate::noise::Kind
+
+-- One simple command: its words with quotes resolved, where its text ends, and
+-- whether that text already ends in `2>&1`.
+@derive Debug Clone PartialEq Eq
+pub data Simple
+  pub words  (Vec String)
+  pub end    usize
+  pub merged bool
+
+-- Claude Code itself does not analyse a longer command.
+pub const LONGEST : usize = 10000
+
+-- Words that open or continue a compound statement when they come first.
+const KEYWORDS : &[&str] = &["if", "then", "elif", "else", "fi", "for", "while", "until", "do", "done", "case", "esac", "select", "function", "time", "coproc", "!", "[[", "((", "{{", "}}"]
+
+-- Builtins after which the rest of the command does not mean what it says, or
+-- that read the terminal.
+const CHANGERS : &[&str] = &["set", "shopt", "setopt", "unsetopt", "emulate", "trap", "eval", "exec", "source", ".", "alias", "unalias", "enable", "read", "select", "wait", "bg", "fg", "disown", "return"]
+
+-- What vctx's hook rewrites. Two hooks see the same call and Claude Code runs
+-- only one of two rewrites, so a command with any of these is never vrun's.
+const READERS : &[&str] = &["cat", "head", "tail", "sed", "nl", "grep", "egrep", "fgrep", "rg", "ls", "find", "tree", "fd", "bat", "less", "more"]
+
+data Scan
+  out     (Vec Simple)
+  words   (Vec String)
+  word    String
+  in_word bool
+  merged  bool
+  end     usize
+
+-- The word being read is complete.
+close : &mut Scan -> ()
+close s =
+  | s.in_word =
+    s.words.push (std::mem::take (&mut s.word))
+    s.in_word := false
+  ()
+
+-- The simple command being read is complete.
+finish : &mut Scan -> ()
+finish s =
+  close s
+  | !(s.words.is_empty ()) =
+    s.out.push (Simple {
+      words = std::mem::take (&mut s.words),
+      end = s.end,
+      merged = s.merged,
+    })
+  s.merged := false
+  ()
+
+at : &[(usize, char)] -> usize -> char
+at cs i = (cs.get i).map_or '\u{0}' (\c -> c.1)
+
+-- The simple commands of `text`, or None when it is anything but a plain
+-- sequence of them.
+pub split : &str -> Option (Vec Simple)
+split text =
+  | text.len () > LONGEST || text.contains '\u{0}' =
+    return None
+  cs    = text.char_indices ().collect () : Vec (usize, char)
+  n     = cs.len ()
+  mut s = Scan {
+    out = Vec::new (),
+    words = Vec::new (),
+    word = String::new (),
+    in_word = false,
+    merged = false,
+    end = 0,
+  }
+  mut i = 0 : usize
+  loop
+    | i >= n =
+      break
+    c = at (&cs) i
+    d = at (&cs) (i + 1)
+    -- Nothing but a separator may follow a closing `2>&1`.
+    | s.merged && !(c == ' ' || c == '\t' || c == '\n' || c == ';' || c == '&') =
+      return None
+    | c == '\\' && d == '\n'                                                      =
+      close (&mut s)
+      i += 2
+    | c == ' ' || c == '\t'                                                       =
+      close (&mut s)
+      i += 1
+    | c == '\n'                                                                   =
+      finish (&mut s)
+      i += 1
+    | c == ';'                                                                    =
+      | d == ';' || d == '&' || s.words.is_empty () && !s.in_word =
+        return None
+      finish (&mut s)
+      i += 1
+    | c == '&' && d == '&' || c == '|' && d == '|'                                =
+      close (&mut s)
+      | s.words.is_empty () =
+        return None
+      finish (&mut s)
+      i += 2
+    | !s.in_word && c == '2' && d == '>'                                          =
+      | at (&cs) (i + 2) != '&' || at (&cs) (i + 3) != '1' || s.words.is_empty () =
+        return None
+      s.merged := true
+      i += 4
+      s.end := (cs.get i).map_or (text.len ()) (\e -> e.0)
+    | "&|<>()`".contains c || !s.in_word && c == '#'                              =
+      return None
+    | _                                                                           =
+      s.in_word := true
+      Some next = word_part (&cs) i (&mut s.word) else return None
+      i := next
+      s.end := (cs.get i).map_or (text.len ()) (\e -> e.0)
+  finish (&mut s)
+  Some s.out
+
+-- One piece of a word from `i`: a quoted run, an escape or a character. The
+-- index after it, or None for an open quote or anything the shell would run.
+word_part : &[(usize, char)] -> usize -> &mut String -> Option usize
+word_part cs start word =
+  n     = cs.len ()
+  c     = at cs start
+  mut i = start + 1
+  | c == '\\'                        =
+    | i >= n =
+      return None
+    word.push (at cs i)
+    Some (i + 1)
+  | c == '$' && !(expands_safely cs i) = None
+  | c == '\''                        =
+    loop
+      | i >= n =
+        return None
+      | at cs i == '\'' =
+        break
+      word.push (at cs i)
+      i += 1
+    Some (i + 1)
+  | c == '"'                         =
+    loop
+      | i >= n || at cs i == '`' || at cs i == '$' && !(expands_safely cs (i + 1)) =
+        return None
+      | at cs i == '"' =
+        break
+      | at cs i == '\\' =
+        i += 1
+
+      | i < n = word.push (at cs i)
+      i += 1
+    Some (i + 1)
+  | _                                =
+    word.push c
+    Some i
+
+-- After a `$`: a plain `$name`, `$?`, or `${name}`. Not a substitution, not
+-- `$'...'`, not an expansion that assigns or runs something.
+expands_safely : &[(usize, char)] -> usize -> bool
+expands_safely cs start =
+  c = at cs start
+  | c == '(' || c == '[' || c == '\'' || c == '"' = false
+  | c == '\u{7b}'                                  =
+    mut i = start + 1
+    loop
+      | !((at cs i).is_ascii_alphanumeric () || at cs i == '_') =
+        break
+      i += 1
+    at cs i == '\u{7d}' && i > start + 1
+  | _                                              = true
+
+-- What each simple command is to vrun.
+@derive Debug Clone Copy PartialEq Eq
+pub data Role
+  = Filtered Kind
+  | Other
+  | Blocker
+
+base : &str -> &str
+base word = (word.rsplit '/').next ().unwrap_or word
+
+assignment : &str -> bool
+assignment w =
+  | w.split_once '=' is Some (name, _) = !(name.is_empty ()) && !(name.starts_with (\c : char -> c.is_ascii_digit ())) && name.chars ().all (\c -> c.is_ascii_alphanumeric () || c == '_')
+  | _                                  = false
+
+pub role : &[String] -> Role
+role words =
+  first = (words.first ()).map_or "" (\w -> w.as_str ())
+  | KEYWORDS.contains (&first) || CHANGERS.contains (&first) || reads words = Role::Blocker
+  | kind_of words is Some k                                  = Role::Filtered k
+  | _                                                        = Role::Other
+
+-- Whether the program that runs, wrappers seen through, is a reader.
+reads : &[String] -> bool
+reads words = (unwrapped words).first ().is_some_and (\w -> READERS.contains (&base w))
+
+-- Skip options from the front; `valued` ones take the next word too.
+after_options : given <'a> &'a [String] -> &[&str] -> &'a [String]
+after_options words valued =
+  mut rest = words
+  loop
+    Some w = rest.first () else break
+    | !(w.starts_with '-') || w == "-" || w == "--" =
+      break
+    skip =
+      -- nix: `--option NAME VALUE`.
+      | w == "--option"                = 3
+      | valued.contains (&w.as_str ()) = 2
+      | _                              = 1
+    rest := (rest.get (skip..rest.len ())).unwrap_or (&[])
+  rest
+
+dropped : &[String] -> usize -> &[String]
+dropped words k = (words.get (k..words.len ())).unwrap_or (&[])
+
+-- The words after the first word that is one of `marks`.
+after_mark : given <'a> &'a [String] -> &[&str] -> &'a [String]
+after_mark words marks =
+  | words.iter ().position (\w -> marks.contains (&w.as_str ())) is Some i = dropped words (i + 1)
+  | _                                                                      = &[]
+
+-- The command itself, past assignments and the wrappers that only run it:
+-- env, timeout, nice, nohup, stdbuf, command, with-devenv, devenv shell --,
+-- nix develop|shell -c, direnv exec. Empty when a wrapper runs nothing we see.
+pub unwrapped : &[String] -> &[String]
+unwrapped words =
+  mut rest = words
+  loop
+    Some w = rest.first () else break
+    more = dropped rest 1
+    name = base w
+    sub  = (more.first ()).map_or "" (\m -> m.as_str ())
+    | assignment w                                                    =
+      rest := more
+    | name == "env"                                                   =
+      rest := after_options more (&["-u", "--unset", "-C", "--chdir"])
+    | name == "timeout"                                               =
+      rest := dropped (after_options more (&["-k", "-s", "--kill-after", "--signal"])) 1
+    | name == "nice"                                                  =
+      rest := after_options more (&["-n", "--adjustment"])
+    | name == "stdbuf"                                                =
+      rest := after_options more (&["-i", "-o", "-e"])
+    | name == "nohup" || name == "with-devenv" || name == "command" && !(sub.starts_with '-') =
+      rest := more
+    | name == "devenv" && sub == "shell"                              =
+      rest := after_mark more (&["--"])
+    | name == "direnv" && sub == "exec"                               =
+      rest := dropped more 2
+    | name == "nix" && (sub == "develop" || sub == "shell")           =
+      rest := after_mark more (&["-c", "--command"])
+    | _                                                               =
+      break
+  rest
+
+-- The filter for a command line, or None when no filter knows its output.
+pub kind_of : &[String] -> Option Kind
+kind_of words =
+  cmd = unwrapped words
+  Some first = cmd.first () else return None
+  args = dropped cmd 1
+  name = base first
+  | name == "bash" || name == "sh" || name == "zsh" = script_kind args
+  | name == "cargo"                                 = cargo_kind args
+  | name == "cargo-nextest"                         = Some Kind::Cargo
+  | name == "git"                                   = git_kind args
+  | name == "nix"                                   = nix_kind args
+  | name == "nix-build"                             = Some Kind::Tools
+  | name == "assay"                                 = when (first_of args == "run") Kind::Tools
+  | name == "prek" || name == "pre-commit"          = when (args.is_empty () || first_of args == "run") Kind::Tools
+  | name == "moon"                                  = when (["run", "check", "ci"].contains (&first_of args)) Kind::Tools
+  | name == "gh"                                    = gh_kind args
+  | _                                               = None
+
+when : bool -> Kind -> Option Kind
+when yes k =
+  | yes = Some k
+  | _   = None
+
+first_of : &[String] -> &str
+first_of words = (words.first ()).map_or "" (\w -> w.as_str ())
+
+has : &[String] -> &str -> bool
+has words w = words.iter ().any (\x -> x == w)
+
+-- `bash -c SCRIPT`: the filter all its commands share; Tools when they differ;
+-- None when any part is not a command we know or a plain cd, export or echo.
+script_kind : &[String] -> Option Kind
+script_kind args =
+  | args.len () != 2 || !(args[0].starts_with '-' && args[0].ends_with 'c') || args[0].starts_with "--" =
+    return None
+  Some parts = split (&args[1]) else return None
+  mut kind = None : Option Kind
+  mut it = parts.iter ()
+  loop
+    Some p = it.next () else break
+    word = first_of (&p.words)
+    | role (&p.words) is Role::Filtered k =
+      kind :=
+        | kind is Some have =
+          | have == k = Some k
+          | _         = Some Kind::Tools
+        | _                 = Some k
+    | !(["cd", "export", "echo", "true", "set", "unset"].contains (&word) || p.words.iter ().all (\w -> assignment w)) =
+      return None
+  kind
+
+cargo_kind : &[String] -> Option Kind
+cargo_kind args =
+  | args.iter ().any (\a -> a.starts_with "--message-format") =
+    return None
+  plain =
+    | (first_of args).starts_with '+' = dropped args 1
+    | _                               = args
+  sub = first_of (after_options plain (&["--manifest-path", "--config", "--color", "-Z", "-C"]))
+  when (["build", "b", "check", "c", "clippy", "test", "t", "nextest"].contains (&sub)) Kind::Cargo
+
+git_kind : &[String] -> Option Kind
+git_kind args =
+  sub = first_of (after_options args (&["-C", "-c", "--git-dir", "--work-tree", "--namespace"]))
+  | has args "-z"                                            = None
+  | sub == "status"                                          = Some Kind::Status
+  | sub == "push" || sub == "fetch" || sub == "pull"         = Some Kind::Tools
+  | (sub == "log" || sub == "diff" || sub == "show") && !(has args "-i") = Some Kind::Text
+  | _                                                        = None
+
+nix_kind : &[String] -> Option Kind
+nix_kind args =
+  rest = after_options args (&["--extra-experimental-features", "--experimental-features", "--log-format"])
+  sub  = first_of rest
+  next = first_of (dropped rest 1)
+  when (sub == "build" || sub == "eval" || sub == "flake" && (next == "check" || next == "show")) Kind::Tools
+
+gh_kind : &[String] -> Option Kind
+gh_kind args =
+  sub  = first_of args
+  next = first_of (dropped args 1)
+  when (sub == "run" && next == "watch" || sub == "pr" && next == "checks" && has args "--watch") Kind::Watch
+
+@cfg test
+argv : &str -> Vec String
+argv text = (text.split_whitespace ().map (\w -> w.to_string ())).collect ()
+
+@cfg test
+kinds : &[&str] -> Option Kind -> ()
+kinds commands want =
+  mut it = commands.iter ()
+  loop
+    Some c = it.next () else break
+    assert_eq! \-> kind_of (&argv c) \-> want \-> "{c}"
+  ()
+
+test "programs and subcommands a filter exists for"
+  kinds (&["cargo test", "cargo +nightly build --release", "cargo --manifest-path x/Cargo.toml clippy", "cargo nextest run -p a", "cargo t"]) (Some Kind::Cargo)
+  kinds (&["nix build .#x -L", "nix flake check", "nix flake show", "nix --option cores 4 build", "nix eval .#a", "assay run .", "prek run -a", "prek", "moon run a:b", "git push", "git -C /x fetch origin", "git pull --rebase", "nix-build"]) (Some Kind::Tools)
+  kinds (&["git status", "git -C /x status -s"]) (Some Kind::Status)
+  kinds (&["git log -5", "git --no-pager diff --stat", "git show HEAD"]) (Some Kind::Text)
+  kinds (&["gh run watch 12", "gh pr checks 3 --watch"]) (Some Kind::Watch)
+
+test "everything else has none"
+  kinds (&["cargo run", "cargo", "cargo build --message-format=json", "git commit -m x", "git add -p", "git status -z", "git", "nix develop", "nix run .#x", "nix flake update", "gh pr checks 3", "gh run view 1", "assay discover .", "ls", "python x.py", "env", "timeout 5", "", "devenv shell", "command -v cargo"]) None
+
+test "wrappers are seen through"
+  kinds (&["bin/with-devenv cargo test", "devenv shell -- cargo test", "nix develop .#x -c cargo test", "nix shell nixpkgs#cargo --command cargo build", "env -u B A=1 cargo test", "A=1 B=2 cargo test", "timeout 60 cargo test", "timeout -k 5 60 bin/with-devenv cargo test", "nice -n 19 cargo build", "command cargo test", "/nix/store/x/bin/cargo test", "direnv exec . cargo test"]) (Some Kind::Cargo)
+
+@cfg test
+script : &str -> Option Kind
+script s = kind_of (&["bin/with-devenv".to_string (), "bash".to_string (), "-c".to_string (), s.to_string ()])
+
+test "bash -c is judged by every command in it"
+  assert_eq! \-> script "cd x && cargo fmt; cargo test" \-> None
+  assert_eq! \-> script "cd x && cargo test" \-> Some Kind::Cargo
+  assert_eq! \-> script "set -e; cd x; cargo build && git push" \-> Some Kind::Tools
+  assert_eq! \-> script "cargo test | tail" \-> None
+  assert_eq! \-> script "cat a && cargo test" \-> None
+
+@cfg test
+ends : &str -> Option (Vec (String, bool))
+ends text = (split text).map (\v -> (v.iter ().map (\p -> ends_of text p)).collect ())
+
+@cfg test
+ends_of : &str -> &Simple -> (String, bool)
+ends_of text p =
+  cut = (text.get (0..p.end)).unwrap_or ""
+  (cut.to_string (), p.merged)
+
+test "split: the text of each command, and its closing 2>&1"
+  assert_eq! \-> ends "cd 'a b' && cargo test  2>&1 ; echo \"$?\"" \-> Some ([("cd 'a b'".to_string (), false), ("cd 'a b' && cargo test  2>&1".to_string (), true), ("cd 'a b' && cargo test  2>&1 ; echo \"$?\"".to_string (), false)].to_vec ())
+  words = ((split "a 'b c'\"d\"\\ e \"\"").expect "plain")[0].words.clone ()
+  assert_eq! \-> words \-> ["a".to_string (), "b cd e".to_string (), String::new ()].to_vec ()
+
+test "split: anything else is refused"
+  open  = "\u{7b}"
+  shut  = "\u{7d}"
+  lines = ["a | b", "a |& b", "a &", "a & b", "a > f", "a 2> f", "a 2>/dev/null", "a &> f", "a >&2", "a < f", "a <<E\nx\nE", "a <<< x", "a $(b)", "a `b`", "a \"$(b)\"", "a \"`b`\"", "a <(b)", "(a)", "a # b", "# a", "a 'b", "a \"b", "a \\", "a $'x'", "a ;; b", "; a", "&& a", "a && && b", "a 2>&1 b", "a 2>&1 | b", "a 2>&12", "2>&1", "a $[1]"].to_vec () : Vec (&str)
+  mut it = lines.iter ()
+  loop
+    Some l = it.next () else break
+    assert_eq! \-> split l \-> None \-> "{l}"
+  assert_eq! \-> split (&["a $", open, "X:=1", shut].concat ()) \-> None
+  assert! \-> (split (&["a $", open, "X", shut].concat ())).is_some ()
+
+test "a quoted or escaped separator is part of a word"
+  one = split "git log --grep='a && b; c | d' \"x > y\" a\\;b"
+  assert_eq! \-> one.map (\v -> v.len ()) \-> Some 1
+
+test "roles: keywords, changers and vctx's readers block the whole command"
+  mut it = ["if", "set -e", "cat x", "head -3 x", "sed -n 1p x", "bin/with-devenv rg x", "find .", "/bin/ls", "exec cargo test", "time cargo test"].iter ()
+  loop
+    Some c = it.next () else break
+    assert_eq! \-> role (&argv c) \-> Role::Blocker \-> "{c}"
+  assert_eq! \-> role (&argv "echo cat") \-> Role::Other
+  assert_eq! \-> role (&argv "cargo test") \-> Role::Filtered Kind::Cargo

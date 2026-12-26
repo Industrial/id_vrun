@@ -1,0 +1,146 @@
+-- The raw output's file: everything the command printed, unfiltered.
+--
+-- It may hold anything a command prints, so it is private: mode 0600 in a
+-- directory of mode 0700, $XDG_STATE_HOME/vrun or ~/.local/state/vrun. It is
+-- written while the command runs and deleted at the end when nothing was left
+-- out. Retention is bounded: each run first deletes what is over the limits
+-- below. No daemon does it.
+
+import std::fs::{DirBuilder, File, OpenOptions, Permissions}
+import std::io::Write
+import std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt}
+import std::path::{Path, PathBuf}
+import std::time::{Duration, SystemTime, UNIX_EPOCH}
+
+pub const KEEP_FILES : usize = 200
+pub const KEEP_BYTES : u64 = 256 * 1024 * 1024
+pub const KEEP_AGE : Duration = Duration::from_secs (7 * 24 * 3600)
+
+-- A file written this recently may belong to a running command, and an agent
+-- may be about to read it: never deleted, whatever the limits say.
+pub const FRESH : Duration = Duration::from_secs 3600
+
+-- One command cannot fill the disk: past this its raw file stops growing.
+pub const FILE_BYTES : u64 = 64 * 1024 * 1024
+
+pub data Spill
+  pub path    PathBuf
+  file        File
+  written     u64
+  -- Not everything is in the file: it is full, or a write failed.
+  pub partial bool
+
+-- $XDG_STATE_HOME/vrun, else ~/.local/state/vrun.
+pub directory : Option String -> Option String -> Option PathBuf
+directory state home =
+  | state.filter (\s -> s.starts_with '/') is Some s = Some ((Path::new (&s)).join "vrun")
+  | _                                                = (home.filter (\h -> h.starts_with '/')).map (\h -> (Path::new (&h)).join ".local/state/vrun")
+
+env_of : &str -> Option String
+env_of key = (std::env::var key).ok ()
+
+-- A new file for this run in this user's state directory.
+pub create : std::io::Result Spill
+create =
+  Some dir = directory (env_of "XDG_STATE_HOME") (env_of "HOME") else return Err (std::io::Error::other "neither XDG_STATE_HOME nor HOME is set")
+  create_in (&dir)
+
+-- A new file for this run in `dir`, made private first.
+pub create_in : &Path -> std::io::Result Spill
+create_in dir =
+  mut builder = DirBuilder::new ()
+  builder.recursive true
+  builder.mode 0o700
+  (builder.create dir)?
+  (std::fs::set_permissions dir (Permissions::from_mode 0o700))?
+  prune dir (SystemTime::now ())
+  now  = ((SystemTime::now ()).duration_since UNIX_EPOCH).unwrap_or_default ()
+  path = dir.join (format! \-> "{now.as_millis ()}-{std::process::id ()}.log")
+  mut options = OpenOptions::new ()
+  options.write true
+  options.create_new true
+  options.mode 0o600
+  file = (options.open (&path))?
+  Ok (Spill {
+    path,
+    file,
+    written = 0,
+    partial = false,
+  })
+
+pub append : &mut Spill -> &[u8] -> ()
+append s bytes =
+  | s.partial                                       = ()
+  | s.written + bytes.len () as u64 > FILE_BYTES     =
+    s.partial := true
+  | s.file.write_all bytes is Err _                 =
+    s.partial := true
+  | _                                               =
+    s.written += bytes.len () as u64
+  ()
+
+-- Nothing printed names the file: delete it.
+pub discard : &Spill -> ()
+discard s =
+  (std::fs::remove_file (&s.path)).ok ()
+  ()
+
+-- Which files go, given (age, size) newest first.
+pub expired : &[(Duration, u64)] -> Vec bool
+expired files =
+  mut total = 0 : u64
+  mut out   = Vec::new () : Vec bool
+  mut it = files.iter ()
+  loop
+    Some (age, size) = it.next () else break
+    total += size
+    out.push (*age > FRESH && (*age > KEEP_AGE || out.len () >= KEEP_FILES || total > KEEP_BYTES))
+  out
+
+-- Delete the raw files in `dir` that are over the limits. Only `*.log` files,
+-- and a failure to list or delete is no reason not to run the command.
+prune : &Path -> SystemTime -> ()
+prune dir now =
+  Ok entries = std::fs::read_dir dir else return ()
+  found      = entries.filter_map (\e -> e.ok ())
+  mut files  = (found.filter_map (\e -> aged (&e.path ()) now)).collect () : Vec (Duration, u64, PathBuf)
+  files.sort ()
+  facts   = (files.iter ().map (\f -> (f.0, f.1))).collect () : Vec (Duration, u64)
+  verdict = expired (&facts)
+  mut it = files.iter ().zip verdict
+  loop
+    Some (f, gone) = it.next () else break
+    | gone = (std::fs::remove_file (&f.2)).ok ()
+  ()
+
+aged : &Path -> SystemTime -> Option (Duration, u64, PathBuf)
+aged path now =
+  Ok meta = std::fs::symlink_metadata path else return None
+  Ok when = meta.modified () else return None
+  | !(meta.is_file ()) || path.extension () != Some (std::ffi::OsStr::new "log") = None
+  | _                                                                            = Some ((now.duration_since when).unwrap_or_default (), meta.len (), path.to_path_buf ())
+
+test "the directory follows XDG_STATE_HOME, then HOME, and nothing relative"
+  s = \x : &str -> Some (x.to_string ())
+  assert_eq! \-> directory (s "/s") (s "/h") \-> Some (PathBuf::from "/s/vrun")
+  assert_eq! \-> directory (s "") (s "/h") \-> Some (PathBuf::from "/h/.local/state/vrun")
+  assert_eq! \-> directory (s "rel") None \-> None
+
+test "retention: by age, count and size, and never a fresh file"
+  hour = Duration::from_secs 3600
+  assert_eq! \-> expired (&[(hour / 2, KEEP_BYTES * 2), (hour * 2, 1), (KEEP_AGE * 2, 1)]) \-> [false, true, true].to_vec ()
+  many = [(hour * 2, 1)].repeat 300 : Vec (Duration, u64)
+  assert_eq! \-> ((expired (&many)).iter ().filter (\g -> **g)).count () \-> 100
+
+test "the file and its directory are private, hold the bytes, and can be discarded"
+  dir   = (std::env::temp_dir ()).join (format! \-> "vrun-spill-{std::process::id ()}")
+  mut s = (create_in (&dir)).expect "created"
+  text  = "raw \u{1b}[1m bytes\n"
+  append (&mut s) (text.as_bytes ())
+  mode  = \p : &Path -> ((std::fs::metadata p).expect "metadata").permissions ().mode () & 0o777
+  assert_eq! \-> mode (&dir) \-> 0o700
+  assert_eq! \-> mode (&s.path) \-> 0o600
+  assert_eq! \-> (std::fs::read_to_string (&s.path)).expect "text" \-> "raw \u{1b}[1m bytes\n"
+  discard (&s)
+  assert! \-> !(s.path.exists ())
+  (std::fs::remove_dir_all (&dir)).ok ()

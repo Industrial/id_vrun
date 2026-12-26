@@ -1,0 +1,239 @@
+-- What is noise, and what never is. Pure: one line in, a verdict out.
+--
+-- Lossless first. A line is noise only when it has the exact shape a known
+-- tool prints for progress, a pass or a skip; every pattern below is anchored
+-- at both ends. Anything else is kept, so a format this file has never seen
+-- passes through unchanged.
+--
+-- `key_line` is the other half: the lines that survive even when the output is
+-- over the cap (engine.vlt): errors, warnings, failures, summaries, locations.
+
+import regex::Regex
+
+-- Which filter a command gets (command.vlt decides).
+--   Cargo   cargo build/check/clippy/test/nextest
+--   Tools   nix, assay, prek, moon, git push/fetch/pull: tools that run or
+--           stream other tools, so every pattern applies
+--   Status  git status: only its `(use "git ..." ...)` hints
+--   Text    git diff/log/show and unknown programs: content, nothing is noise
+--   Watch   gh run watch, gh pr checks --watch: the same table again and again
+@derive Debug Clone Copy PartialEq Eq
+pub data Kind
+  = Cargo
+  | Tools
+  | Status
+  | Text
+  | Watch
+
+-- Why a line was left out; the count of each is in the closing notice.
+@derive Debug Clone Copy PartialEq Eq PartialOrd Ord
+pub data Noise
+  = Progress
+  | Passed
+  | Skipped
+  | Hint
+  | Repeated
+  | Frame
+
+pub name_of : Kind -> &'static str
+name_of k =
+  | k is Kind::Cargo  = "cargo"
+  | k is Kind::Tools  = "tools"
+  | k is Kind::Status = "status"
+  | k is Kind::Text   = "text"
+  | k is Kind::Watch  = "watch"
+
+pub kind_named : &str -> Option Kind
+kind_named s = ([Kind::Cargo, Kind::Tools, Kind::Status, Kind::Text, Kind::Watch].to_vec ().into_iter ()).find (\k -> name_of (*k) == s)
+
+-- "3 progress lines", for the notice.
+pub counted : Noise -> usize -> String
+counted n many =
+  one = many == 1
+  what =
+    | n is Noise::Progress && one = "progress line"
+    | n is Noise::Progress        = "progress lines"
+    | n is Noise::Passed && one   = "pass"
+    | n is Noise::Passed          = "passes"
+    | n is Noise::Skipped && one  = "skipped hook"
+    | n is Noise::Skipped         = "skipped hooks"
+    | n is Noise::Hint && one     = "git hint"
+    | n is Noise::Hint            = "git hints"
+    | n is Noise::Repeated && one = "repeated line"
+    | n is Noise::Repeated        = "repeated lines"
+    | n is Noise::Frame && one    = "earlier refresh"
+    | _                           = "earlier refreshes"
+  "{many} {what}"
+
+@derive Debug Clone
+pub data Rules
+  escapes  Regex
+  nested   Regex
+  cargo    (Vec Regex)
+  passes   (Vec Regex)
+  tools    (Vec Regex)
+  tool_ok  (Vec Regex)
+  skips    (Vec Regex)
+  debug    Regex
+  hint     Regex
+  key      Regex
+  summary  Regex
+  text_key Regex
+
+all : &[&str] -> Vec Regex
+all patterns = (patterns.iter ().map (\p -> (Regex::new p).expect "a pattern in noise.vlt compiles")).collect ()
+
+one : &str -> Regex
+one pattern = (Regex::new pattern).expect "a pattern in noise.vlt compiles"
+
+-- cargo's status lines: the verb right-aligned to column 12, then a crate and
+-- its version. `Compiling thiserror v2.0.1 (/path)` is progress whatever the
+-- crate is called; `Blocking waiting for file lock` and `Updating x v1 -> v2`
+-- are news and have no pattern.
+const CARGO : &[&str] = &[
+  r"^ +(Compiling|Checking|Fresh|Dirty|Downloaded|Documenting) [A-Za-z0-9_-]+ v[0-9]\S*( \([^()]*\))*$",
+  r"^ +Downloaded [0-9]+ crates? \([^()]*\) in \S+$",
+  r"^ +Downloading crates \.\.\.$",
+  r"^ +Updating (crates\.io index|git repository `[^`]*`|`[^`]*` index)$",
+  r"^ +(Building|Downloading|Fetch) \[[=> ]*\] .*$",
+]
+
+-- libtest and nextest. `ignored` lines carry a reason and stay.
+const PASSES : &[&str] = &[
+  r"^test \S.* \.\.\. ok( <[0-9.]+s>)?$",
+  r"^ +(PASS|START) \[ *[0-9.]*s?\] .*$",
+]
+
+-- nix, git's transfer counters, moon's cache hits, gh's refresh banner.
+const TOOLS : &[&str] = &[
+  r"^copying path '/nix/store/[^']*' (from|to) '[^']*'\.\.\.$",
+  r"^copying [0-9]+ paths\.\.\.$",
+  r"^building '/nix/store/[^']*\.drv'\.\.\.$",
+  r"^evaluating ('[^']*'|flake|derivation '[^']*')\.\.\.$",
+  r"^checking (flake output '[^']*'|derivation \S+|NixOS configuration '[^']*'|NixOS module '[^']*'|overlay '[^']*'|app '[^']*')\.\.\.$",
+  r"^derivation evaluated to /nix/store/\S+\.drv$",
+  r"^(remote: )?(Enumerating|Counting|Compressing|Writing|Receiving|Unpacking) objects: .*$",
+  r"^(remote: )?Resolving deltas: .*$",
+  r"^(remote: )?Total [0-9]+ \(delta [0-9]+\), reused [0-9]+ \(delta [0-9]+\).*$",
+  r"^Delta compression using up to [0-9]+ threads$",
+  r"^Updating files: +[0-9]+% .*$",
+]
+
+const TOOL_PASSES : &[&str] = &[
+  r"^PASS \S+$",
+  r"^\S.*\.\.\.+(\([^()]*\))?Passed$",
+  r"^▮▮▮▮ \S+:\S+ \((cached|cached from remote|no op)(, [0-9a-f]+)?\)$",
+]
+
+const SKIPS : &[&str] = &[
+  r"^\S.*\.\.\.+(\(no files to check\))?Skipped$",
+]
+
+pub rules : Rules
+rules = Rules {
+  escapes = one r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(\x07|\x1b\\)|\x1b[()][A-Za-z0-9]|\x1b[=>78]",
+  -- What a wrapping tool puts before a line: `drv-name> ` (nix -L), `project:task | ` (moon).
+  nested = one r"^([A-Za-z0-9_.+?=-]+> | ?[A-Za-z0-9_./-]+:[A-Za-z0-9_./-]+ \| )(.*)$",
+  cargo = all CARGO,
+  passes = all PASSES,
+  tools = all TOOLS,
+  tool_ok = all TOOL_PASSES,
+  skips = all SKIPS,
+  debug = one r"^[0-9-]+T[0-9:.]+Z +(DEBUG|TRACE) .*$",
+  hint = one r"^ +\((use .git .*|commit or discard the untracked or modified content in submodules)\)$",
+  key = one r"(?i)\b(errors?|warnings?|fail|fails|failed|failures?|panic|panicked|fatal|abort|aborted|denied|killed|refused|rejected|cannot|can't|could not|unable|undefined|unexpected|unresolved|unknown|traceback|exception|mismatch|mismatched|conflicts?|timed out|timeout|not found|no such|segfault|segmentation|SIG[A-Z]+)\b|^\s*--> |^\s*(×|✗|✘|X) |^▮▮▮▮ .*\(",
+  summary = one r"^(test result: |\s*Summary \[|[0-9]+/[0-9]+ passed|Tasks: |\s+Finished |exit code)",
+  text_key = one r"^(diff --git |commit [0-9a-f]+|Author: |Date: )",
+}
+
+-- `line` without colour and cursor codes.
+pub plain : &Rules -> &str -> String
+plain r line =
+  | line.contains '\x1b' = (r.escapes.replace_all line "").into_owned ()
+  | _                    = line.to_string ()
+
+hit : &[Regex] -> &str -> bool
+hit set line = set.iter ().any (\p -> p.is_match line)
+
+-- cargo and its test runners.
+cargo_noise : &Rules -> &str -> Option Noise
+cargo_noise r line =
+  | hit (&r.cargo) line  = Some Noise::Progress
+  | hit (&r.passes) line = Some Noise::Passed
+  | _                    = None
+
+tool_noise : &Rules -> &str -> Option Noise
+tool_noise r line =
+  | cargo_noise r line is Some n                   = Some n
+  | hit (&r.tools) line                            = Some Noise::Progress
+  | hit (&r.tool_ok) line                          = Some Noise::Passed
+  | hit (&r.skips) line                            = Some Noise::Skipped
+  | r.debug.is_match line && !(r.key.is_match line) = Some Noise::Progress
+  | _                                              = None
+
+-- The verdict on one line, colour codes already gone and without its newline.
+pub noise : &Rules -> Kind -> &str -> Option Noise
+noise r kind line =
+  | kind is Kind::Cargo  = cargo_noise r line
+  | kind is Kind::Status =
+    | r.hint.is_match line = Some Noise::Hint
+    | _                    = None
+  | kind is Kind::Tools  =
+    | tool_noise r line is Some n = Some n
+    | tool_noise r line is None   =
+      | r.nested.captures line is Some c =
+        rest = (c.get 2).map_or "" (\m -> m.as_str ())
+        tool_noise r rest
+      | r.nested.captures line is None   = None
+  | _                    = None
+
+-- A line that says something went wrong, or sums up: kept even over the cap.
+pub key_line : &Rules -> Kind -> &str -> bool
+key_line r kind line =
+  | kind is Kind::Text = r.text_key.is_match line || r.key.is_match line
+  | _                  = r.key.is_match line || r.summary.is_match line
+
+test "cargo: progress and passes, whatever the crate or the test is called"
+  r = rules ()
+  k = Kind::Cargo
+  assert_eq! \-> noise (&r) k "   Compiling thiserror v2.0.24" \-> Some Noise::Progress
+  assert_eq! \-> noise (&r) k "   Compiling demo v0.1.0 (/tmp/demo/app)" \-> Some Noise::Progress
+  assert_eq! \-> noise (&r) k "   Compiling error-macro v0.1.0 (proc-macro) (/tmp/demo)" \-> Some Noise::Progress
+  assert_eq! \-> noise (&r) k "test tests::returns_error ... ok" \-> Some Noise::Passed
+  assert_eq! \-> noise (&r) k "test src/lib.rs - add (line 4) ... ok" \-> Some Noise::Passed
+  assert_eq! \-> noise (&r) k "        PASS [   0.005s] (45/62) demo tests::a" \-> Some Noise::Passed
+
+test "cargo: news stays"
+  r    = rules ()
+  kept = ["    Blocking waiting for file lock on build directory", "    Updating serde v1.0.1 -> v1.0.2", "    Finished `test` profile [unoptimized] target(s) in 0.04s", "test a ... FAILED", "test a ... ignored, needs network", "test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s", "        FAIL [   0.014s] (62/62) demo a", "        SLOW [> 60.000s] demo a", "Compiling my own things", "PASS words", "running 3 tests"].to_vec ()
+  mut it = kept.into_iter ()
+  loop
+    Some l = it.next () else break
+    assert_eq! \-> noise (&r) Kind::Cargo l \-> None \-> "{l}"
+
+test "tools: nix, git, assay, prek, moon; and the same behind a nested prefix"
+  r     = rules ()
+  k     = Kind::Tools
+  drops = ["copying path '/nix/store/abc-x' from 'https://cache.nixos.org'...", "building '/nix/store/abc-x.drv'...", "evaluating 'checks.x86_64-linux'...", "checking derivation packages.x86_64-linux.a...", "remote: Counting objects: 100% (5/5), done.        ", "Writing objects: 100% (3/3), 300 bytes | 300.00 KiB/s, done.", "PASS pinsVersion", "check number 1.......Passed", "python only....(no files to check)Skipped", "▮▮▮▮ app:test (cached, 853aa73f)", "demo>    Compiling syn v2.0.1", "app:test | test adds ... ok", " app:test |    Compiling syn v2.0.1", "2026-12-26T18:16:36.740434Z DEBUG prek: 0.3.9"].to_vec ()
+  mut it = drops.into_iter ()
+  loop
+    Some l = it.next () else break
+    assert! \-> (noise (&r) k l).is_some () \-> "{l}"
+  keeps = ["building '/nix/store/abc-x.drv' on 'ssh://mimir'...", "demo> error: no", "FAIL pinsVersion", "strict check....Failed", "these 3 derivations will be built:", "  /nix/store/abc-x.drv", "   2f1733b..d0e3c05  main -> origin/main", " ! [rejected]        main -> main (fetch first)", "2026-12-26T18:16:36Z DEBUG failed to read x", "▮▮▮▮ app:test (4ms, 853aa73f)"].to_vec ()
+  mut it = keeps.into_iter ()
+  loop
+    Some l = it.next () else break
+    assert_eq! \-> noise (&r) k l \-> None \-> "{l}"
+
+test "status hints go, status itself stays; text has no noise at all"
+  r = rules ()
+  assert_eq! \-> noise (&r) Kind::Status "  (use \"git add <file>...\" to update what will be committed)" \-> Some Noise::Hint
+  assert_eq! \-> noise (&r) Kind::Status "\tmodified:   a (untracked content)" \-> None
+  assert_eq! \-> noise (&r) Kind::Text "   Compiling syn v2.0.1" \-> None
+
+test "plain takes colour and cursor codes off"
+  assert_eq! \-> plain (&rules ()) "\x1b[32;1m├───\x1b[0m\x1b[1mchecks\x1b[0m\x1b(B" \-> "├───checks"
+
+test "kinds have names both ways"
+  assert_eq! \-> kind_named "tools" \-> Some Kind::Tools
+  assert_eq! \-> kind_named "nope" \-> None

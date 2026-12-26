@@ -1,0 +1,486 @@
+-- The filter itself: raw lines in, the lines to print out. Pure and streaming:
+-- a line is printed as soon as nothing later could change what is printed for
+-- it, so a killed command has already reported nearly all it said.
+--
+-- Three stages.
+--
+-- 1. Noise. A noise line (noise.vlt) is left out and counted; an exact
+--    immediate repeat is folded into a count. Leaving lines out costs a
+--    closing notice, so it only starts once it has saved MIN_SAVED bytes:
+--    until then the lines from the first noise line on are held, and if the
+--    output ends, pauses or grows past HOLD first, they are printed as they
+--    came. A small output is therefore never touched.
+-- 2. The cap. The first HEAD bytes are printed as they come; what follows is
+--    held until it is clear whether the whole fits CAP. If it does it is
+--    printed whole. If not, the last TAIL bytes are printed at the end, and of
+--    the middle every key line (errors, warnings, summaries), up to KEYS bytes.
+-- 3. The notice, one line: what was left out and where the raw output is.
+--
+-- CAP: in 32,660 Bash results from real sessions 89% of all bytes were in
+-- results under 16,000 bytes. Claude Code replaces a result over 30,000
+-- characters by a 2 KB preview, so everything printed over the cap
+-- (HEAD + KEYS + TAIL and the notices) stays below that.
+
+import std::collections::{BTreeMap, VecDeque}
+
+import crate::noise::{Kind, Noise, Rules, counted, key_line, noise, plain, rules}
+
+pub const HEAD : usize = 4000
+pub const CAP : usize = 16000
+pub const TAIL : usize = 8000
+pub const KEYS : usize = 10000
+pub const MIN_SAVED : usize = 300
+pub const HOLD : usize = 8000
+
+-- A repeated line is folded only when it is long enough to be worth a count.
+pub const REPEAT_MIN : usize = 40
+
+-- After this long with anything left out or held, say where the raw output is:
+-- a command moved to the background by a timeout has then named the file.
+pub const HEARTBEAT_SECS : u64 = 20
+
+@derive Debug Clone
+data Held
+  raw   String
+  shown (Option String)
+  why   (Option Noise)
+
+@derive Debug Clone
+pub data Engine
+  kind      Kind
+  rules     Rules
+  path      (Option String)
+  -- stage 1
+  started   bool
+  pending   (Vec Held)
+  saved     usize
+  held      usize
+  counts    (BTreeMap Noise usize)
+  last      String
+  repeats   usize
+  blank     bool
+  frame     (Vec String)
+  alarms    (Vec String)
+  -- stage 2
+  printed   usize
+  ring      (VecDeque String)
+  ringed    usize
+  over      bool
+  cut       usize
+  cut_bytes usize
+  key_bytes usize
+  keys_cut  usize
+  -- stage 3
+  lines     usize
+  bol       bool
+  beaten    bool
+
+-- `path` is where the raw output is being written. Without one nothing could be
+-- recovered, so nothing is left out: the engine passes everything through.
+pub engine : Kind -> Option String -> Engine
+engine kind path = Engine {
+  kind,
+  rules = rules (),
+  path,
+  started = false,
+  pending = Vec::new (),
+  saved = 0,
+  held = 0,
+  counts = BTreeMap::new (),
+  last = String::new (),
+  repeats = 0,
+  blank = false,
+  frame = Vec::new (),
+  alarms = Vec::new (),
+  printed = 0,
+  ring = VecDeque::new (),
+  ringed = 0,
+  over = false,
+  cut = 0,
+  cut_bytes = 0,
+  key_bytes = 0,
+  keys_cut = 0,
+  lines = 0,
+  bol = true,
+  beaten = false,
+}
+
+-- One raw line, with its newline if it has one. What to print now.
+pub feed : &mut Engine -> &str -> String
+feed e raw =
+  mut out = String::new ()
+  e.lines += 1
+  | e.path.is_none ()     = out.push_str raw
+  | e.kind is Kind::Text  = emit e (&mut out) raw
+  | e.kind is Kind::Watch = watch e (&mut out) raw
+  | _                     = sift e (&mut out) raw
+  out
+
+-- Stage 1 -------------------------------------------------------------------
+
+-- The line without its newline (and the \r of a \r\n), and that ending.
+split_end : &str -> (&str, &str)
+split_end raw =
+  body = (raw.strip_suffix "\r\n").unwrap_or ((raw.strip_suffix '\n').unwrap_or raw)
+  raw.split_at (body.len ())
+
+sift : &mut Engine -> &mut String -> &str -> ()
+sift e out raw =
+  (body, end) = split_end raw
+  clean       = plain (&e.rules) body
+  parts       = (((&clean).split '\r').filter (\p -> !(p.trim ().is_empty ()))).collect () : Vec (&str)
+  last_part   = parts.last ().copied ().unwrap_or ""
+  -- A progress bar redraws its line with \r: the last state counts, and any
+  -- earlier one that reports a problem.
+  mut kept = Vec::new () : Vec String
+  mut it = parts.iter ().take (parts.len ().saturating_sub 1)
+  loop
+    Some p = it.next () else break
+    | (noise (&e.rules) e.kind p).is_none () && key_line (&e.rules) e.kind p && *p != last_part = kept.push ("{p}\n")
+  why = noise (&e.rules) e.kind last_part
+  | why.is_some () =
+    broken e
+    hold e out raw (kept.concat ()) why
+  | last_part.len () >= REPEAT_MIN && *last_part == e.last && kept.is_empty () =
+    e.repeats += 1
+    hold e out raw (String::new ()) (Some Noise::Repeated)
+  | _ =
+    broken e
+    e.last := last_part.to_string ()
+    kept.push ("{last_part}{end}")
+    keep e out raw $ kept.concat ()
+  ()
+
+-- The repeats of the last kept line end here: say how many there were.
+broken : &mut Engine -> ()
+broken e =
+  | e.repeats > 0 =
+    times =
+      | e.repeats == 1 = "once more".to_string ()
+      | _              = "{e.repeats} more times"
+    e.pending.push (Held {
+      raw = String::new (),
+      shown = Some "[vrun] the line above came {times}\n",
+      why = None,
+    })
+  e.repeats := 0
+  e.last := String::new ()
+  ()
+
+-- A noise line: left out, or held while it is not yet worth it.
+hold : &mut Engine -> &mut String -> &str -> String -> Option Noise -> ()
+hold e out raw kept why =
+  e.saved += raw.len ().saturating_sub (kept.len ())
+  shown =
+    | kept.is_empty () = None
+    | _                = Some kept
+  put e out (Held {
+    raw = raw.to_string (),
+    shown,
+    why,
+  })
+  ()
+
+-- A line to keep.
+keep : &mut Engine -> &mut String -> &str -> String -> ()
+keep e out raw shown =
+  e.saved += raw.len ().saturating_sub (shown.len ())
+  put e out (Held {
+    raw = raw.to_string (),
+    shown = Some shown,
+    why = None,
+  })
+  ()
+
+put : &mut Engine -> &mut String -> Held -> ()
+put e out h =
+  e.held += h.raw.len ()
+  e.pending.push h
+  | e.started || e.saved >= MIN_SAVED =
+    e.started := true
+    settle e out
+  | e.saved == 0 || e.held > HOLD     = untouched e out
+  ()
+
+-- Print what is held, filtered.
+settle : &mut Engine -> &mut String -> ()
+settle e out =
+  held = std::mem::take (&mut e.pending)
+  e.held := 0
+  mut it = held.into_iter ()
+  loop
+    Some h = it.next () else break
+    | h.why is Some n =
+      seen = (e.counts.get (&n)).copied ().unwrap_or 0
+      e.counts.insert n (seen + 1)
+
+    | h.shown is Some text =
+      blank = text.trim ().is_empty ()
+      -- Blank lines that only separated what was left out.
+      | !(blank && e.blank) = emit e out (&text)
+      e.blank := blank
+  ()
+
+-- Print what is held exactly as it came.
+untouched : &mut Engine -> &mut String -> ()
+untouched e out =
+  held = std::mem::take (&mut e.pending)
+  e.held := 0
+  e.saved := 0
+  mut it = held.into_iter ()
+  loop
+    Some h = it.next () else break
+    | !(h.raw.is_empty ()) = emit e out (&h.raw)
+  ()
+
+-- A command that prints its whole table on every refresh: only the last table
+-- is printed, after any problem line it no longer shows.
+watch : &mut Engine -> &mut String -> &str -> ()
+watch e out raw =
+  line   = plain (&e.rules) raw
+  banner = line.starts_with "Refreshing " && line.contains "Press Ctrl+C to quit"
+  first  = ((e.frame.iter ().filter (\l -> !(l.trim ().is_empty ()))).find (\l -> !(l.starts_with "Refreshing "))).cloned ().unwrap_or_default ()
+  again  = line.contains '\t' && cell (&first) == cell (&line)
+  | (banner || again) && !(first.is_empty ()) =
+    old = std::mem::take (&mut e.frame)
+    e.started := true
+    e.counts.insert Noise::Frame (1 + (e.counts.get (&Noise::Frame)).copied ().unwrap_or 0)
+    mut it = old.into_iter ()
+    loop
+      Some l = it.next () else break
+      | key_line (&e.rules) e.kind (&l) && !(l.starts_with "Refreshing ") && !(e.alarms.contains (&l)) = e.alarms.push l
+  e.frame.push line
+  | e.frame.len () > 2000 = unframe e out
+  ()
+
+cell : &str -> &str
+cell line = ((line.split '\t').next ()).unwrap_or ""
+
+unframe : &mut Engine -> &mut String -> ()
+unframe e out =
+  frame  = std::mem::take (&mut e.frame)
+  alarms = std::mem::take (&mut e.alarms)
+  mut it = alarms.iter ()
+  loop
+    Some l = it.next () else break
+    | !(frame.contains l) = emit e out l
+  mut it = frame.iter ()
+  loop
+    Some l = it.next () else break
+    emit e out l
+  ()
+
+-- Stage 2 -------------------------------------------------------------------
+
+emit : &mut Engine -> &mut String -> &str -> ()
+emit e out text =
+  | !(e.over) && e.ring.is_empty () && e.printed + text.len () <= HEAD = direct e out text
+  | _                                                                 =
+    e.ringed += text.len ()
+    e.ring.push_back (text.to_string ())
+    | !(e.over) && e.printed + e.ringed > CAP =
+      e.over := true
+      note e out (&"over {CAP / 1000} KB: from here only error, warning and summary lines, then the end")
+    loop
+      | !(e.over && e.ringed > TAIL && e.ring.len () > 1) =
+        break
+      evict e out
+  ()
+
+evict : &mut Engine -> &mut String -> ()
+evict e out =
+  | e.ring.pop_front () is Some line =
+    size = line.len ()
+    e.ringed -= size
+    | key_line (&e.rules) e.kind (line.trim_end ()) =
+      | e.key_bytes + size <= KEYS =
+        e.key_bytes += size
+        direct e out (&line)
+      | _                          =
+        e.keys_cut += 1
+        e.cut += 1
+        e.cut_bytes += size
+    | _                                             =
+      e.cut += 1
+      e.cut_bytes += size
+  ()
+
+direct : &mut Engine -> &mut String -> &str -> ()
+direct e out text =
+  e.printed += text.len ()
+  e.bol := text.ends_with '\n'
+  out.push_str text
+  ()
+
+note : &mut Engine -> &mut String -> &str -> ()
+note e out text =
+  | !(e.bol) = out.push '\n'
+  e.bol := true
+  out.push_str (&"[vrun] {text}\n")
+  ()
+
+-- Stage 3 -------------------------------------------------------------------
+
+-- Called about once a second with the seconds since the start. A pause means a
+-- kept line should not wait any longer: print what is held. Noise alone goes on
+-- waiting, or a slow build would print one `Compiling` line after the other.
+pub tick : &mut Engine -> u64 -> String
+tick e secs =
+  mut out = String::new ()
+  news = e.pending.iter ().any (\h -> h.why.is_none () && !(h.raw.trim ().is_empty ()))
+  | !(e.started) && news = untouched e (&mut out)
+  busy = e.started || !(e.pending.is_empty ()) || !(e.ring.is_empty ()) || !(e.frame.is_empty ())
+  | busy && !(e.beaten) && secs >= HEARTBEAT_SECS =
+    e.beaten := true
+    where_to = e.path.clone ().unwrap_or_default ()
+    note e (&mut out) (&"still running after {secs} s; raw output so far: {where_to}")
+  out
+
+-- Print everything held, now: the command is being stopped (SIGTERM).
+pub flush : &mut Engine -> String
+flush e =
+  mut out = String::new ()
+  drain e (&mut out)
+  notice e (&mut out)
+  out
+
+drain : &mut Engine -> &mut String -> ()
+drain e out =
+  broken e
+  unframe e out
+  | e.started = settle e out
+  | _         = untouched e out
+
+  | e.over && e.cut > 0 && !(e.ring.is_empty ()) = note e out "the end:"
+  mut it = (std::mem::take (&mut e.ring)).into_iter ()
+  loop
+    Some line = it.next () else break
+    direct e out (&line)
+  e.ringed := 0
+  ()
+
+notice : &mut Engine -> &mut String -> ()
+notice e out =
+  mut said = ((e.counts.iter ()).map (\(n, many) -> counted (*n) (*many))).collect () : Vec String
+  | e.cut > 0      = said.push "{e.cut} lines ({e.cut_bytes / 1000} KB) over the cap"
+
+  | e.keys_cut > 0 = said.push "of those {e.keys_cut} look like errors or summaries"
+
+  | !(said.is_empty ()) || e.started =
+    | said.is_empty () = said.push ("colour codes".to_string ())
+    where_to = e.path.clone ().unwrap_or_default ()
+    what     = said.join ", "
+    note e out (&"left out: {what}. Raw output ({e.lines} lines): {where_to}")
+  ()
+
+-- The end of the output.
+pub finish : &mut Engine -> String
+finish e = flush e
+
+-- Whether the raw file is worth keeping: something printed names it.
+pub referred : &Engine -> bool
+referred e = e.started || e.cut > 0 || e.beaten
+
+-- The whole of `text` through a fresh engine; for tests and `measure`.
+pub filtered : Kind -> &str -> String
+filtered kind text =
+  mut e   = engine kind (Some $ "/raw".to_string ())
+  mut out = String::new ()
+  mut it = text.split_inclusive '\n'
+  loop
+    Some line = it.next () else break
+    out.push_str (&feed (&mut e) line)
+  out.push_str (&finish (&mut e))
+  out
+
+@cfg test
+lines : &str -> usize -> &str -> String
+lines prefix n suffix = ((0..n).map (\i -> "{prefix}{i}{suffix}\n")).collect ()
+
+test "a small output is untouched, noise and all"
+  text = "   Compiling a v0.1.0 (/x)\nerror: no\n"
+  assert_eq! \-> filtered Kind::Cargo text \-> text
+  bare = "no newline at the end"
+  assert_eq! \-> filtered Kind::Tools bare \-> bare
+
+test "passes are counted and left out, the failure stays, the notice names the raw output"
+  text = "running 41 tests\n{lines "test ok_" 40 " ... ok"}test bad ... FAILED\n\ntest result: FAILED. 40 passed; 1 failed\n"
+  assert_eq! \-> filtered Kind::Cargo (&text) \-> "running 41 tests\ntest bad ... FAILED\n\ntest result: FAILED. 40 passed; 1 failed\n[vrun] left out: 40 passes. Raw output (44 lines): /raw\n"
+
+test "without a raw file nothing is left out"
+  text  = lines "test ok_" 4000 " ... ok"
+  mut e = engine Kind::Cargo None
+  a     = feed (&mut e) (&text)
+  b     = finish (&mut e)
+  assert_eq! \-> [a, b].concat () \-> text
+
+test "an exact repeat is folded into a count, in place"
+  long = "warning: the same long line of a chatty tool, again and again\n"
+  text = "{long.repeat 9}next\n"
+  want = "{long}[vrun] the line above came 8 more times\nnext\n[vrun] left out: 8 repeated lines. Raw output (10 lines): /raw\n"
+  assert_eq! \-> filtered Kind::Tools (&text) \-> want
+
+test "a redrawn line keeps its last state, and any state that reports a problem"
+  bar = ((0..60).map (\i -> "step {i} of 60\r")).collect () : String
+  out = filtered Kind::Tools (&"{bar}fatal: disk full\rstep 60 of 60, done\n")
+  assert! \-> out.starts_with "fatal: disk full\nstep 60 of 60, done\n[vrun] left out: " \-> "{out}"
+
+test "over the cap: the head, every key line of the middle, the end, and the count"
+  text = "{lines "head line number " 400 ""}src/a.rs:3: error: the one that matters\n{lines "more filler, line " 4000 ""}the very end\n"
+  out  = filtered Kind::Text (&text)
+  assert! \-> out.len () < CAP + 1000
+  assert! \-> out.starts_with "head line number 0\n"
+  assert! \-> out.contains "src/a.rs:3: error: the one that matters\n"
+  assert! \-> out.contains "the very end\n[vrun] left out: "
+  assert! \-> out.contains " over the cap. Raw output (4402 lines): /raw"
+
+test "up to the cap nothing is cut"
+  text = lines "a line of a middling diff " 500 ""
+  assert! \-> text.len () > HEAD && text.len () < CAP
+  assert_eq! \-> filtered Kind::Text (&text) \-> text
+
+test "what is printed over the cap stays under Claude Code's 30,000 characters"
+  text = lines "error: number " 40000 " of very many"
+  out  = filtered Kind::Tools (&text)
+  assert! \-> out.len () < 25000 \-> "{out.len ()}"
+  assert! \-> out.contains "look like errors or summaries"
+
+test "a pause prints a held news line and what came before it, but not noise alone"
+  mut e = engine Kind::Cargo (Some ("/raw".to_string ()))
+  assert_eq! \-> feed (&mut e) "   Compiling a v0.1.0\n" \-> ""
+  assert_eq! \-> tick (&mut e) 1 \-> ""
+  assert_eq! \-> feed (&mut e) "warning: x\n" \-> ""
+  assert_eq! \-> tick (&mut e) 2 \-> "   Compiling a v0.1.0\nwarning: x\n"
+  assert_eq! \-> finish (&mut e) \-> ""
+  assert! \-> !(referred (&e))
+
+test "a long run names the raw output once"
+  mut e = engine Kind::Cargo (Some ("/raw".to_string ()))
+  mut n = 0 : usize
+  loop
+    | n >= 40 =
+      break
+    feed (&mut e) "test some_long_name_of_a_test ... ok\n"
+    n += 1
+  assert_eq! \-> tick (&mut e) 20 \-> "[vrun] still running after 20 s; raw output so far: /raw\n"
+  assert_eq! \-> tick (&mut e) 21 \-> ""
+
+test "a stopped command prints what was held"
+  mut e   = engine Kind::Text (Some ("/raw".to_string ()))
+  text    = lines "some line of text, number " 300 ""
+  mut out = String::new ()
+  mut it = text.split_inclusive '\n'
+  loop
+    Some l = it.next () else break
+    out.push_str (&feed (&mut e) l)
+  assert! \-> out.len () < text.len ()
+  out.push_str (&flush (&mut e))
+  assert_eq! \-> out \-> text
+
+test "a watched table is printed once, in its last state, after a problem it dropped"
+  banner = "Refreshing checks status every 10 seconds. Press Ctrl+C to quit.\n"
+  one    = "{banner}\nbuild\tpending\t0\thttps://x/1\nlint\tfail\t3s\thttps://x/2\n"
+  last   = "build\tpass\t1m\thttps://x/1\nlint\tpass\t4s\thttps://x/2\n"
+  out    = filtered Kind::Watch (&"{one}{one}{last}")
+  want   = "lint\tfail\t3s\thttps://x/2\n{last}[vrun] left out: 2 earlier refreshes. Raw output (10 lines): /raw\n"
+  assert_eq! \-> out \-> want

@@ -1,0 +1,73 @@
+-- The command line.
+
+import std::ffi::OsString
+import std::process::ExitCode
+
+import crate::command::kind_of
+import crate::noise::{Kind, kind_named}
+
+pub const USAGE : &str = "usage: vrun -- CMD [ARGS...]      run CMD, print its output without the noise, exit as it did\n       vrun -c 'SHELL COMMAND'    the same for a shell command (bash -c)\n       CMD 2>&1 | vrun filter KIND\n                                  only the filter; KIND is cargo, tools, status, text or watch\n       vrun hook pre-tool-use     Claude Code's PreToolUse hook: JSON on stdin, JSON on stdout\n       VRUN_DISABLED=1            turns all of it off: commands run as if vrun were not there\n       vrun --version | --help"
+
+usage_error : &str -> ExitCode
+usage_error why =
+  eprintln! \-> "vrun: {why}\n{USAGE}"
+  ExitCode::from 2
+
+-- VRUN_DISABLED=1 turns vrun off: the hook rewrites nothing, `vrun -- CMD` becomes
+-- CMD, and `vrun filter` copies. A sandbox profile that matches commands by their
+-- text (claude-setup's strict.json, excludedCommands) needs them unrewritten.
+disabled : bool
+disabled = off (std::env::var_os "VRUN_DISABLED")
+
+off : Option OsString -> bool
+off value = value.is_some_and (\v -> !(v.is_empty ()) && v != "0")
+
+-- Run `argv` under the filter for what it runs. A program no filter knows is
+-- text: only the cap applies.
+run : &[OsString] -> ExitCode
+run argv =
+  Some program = argv.first () else return usage_error "no command"
+  args = (argv.get (1..argv.len ())).unwrap_or (&[])
+  words = (argv.iter ().map (\a -> a.to_string_lossy ().into_owned ())).collect () : Vec String
+  | disabled () = crate::live::exec program args
+  | _           = crate::live::run ((kind_of (&words)).unwrap_or Kind::Text) program args
+
+-- Fails open: whatever goes wrong, exit 0 with nothing said, and the call runs
+-- as it was.
+hook : ExitCode
+hook =
+  | on_path "vrun" && std::io::read_to_string (std::io::stdin ()) is Ok text =
+    | crate::hook::answer (&text) is Some said && !(disabled ()) = println! \-> "{said}"
+  ExitCode::SUCCESS
+
+-- The rewritten command calls `vrun` by name. If the shell will not find it, the
+-- rewrite would lose the output.
+on_path : &str -> bool
+on_path name =
+  | std::env::var_os "PATH" is Some path = (std::env::split_paths (&path)).any (\d -> (d.join name).is_file ())
+  | _                                    = false
+
+pub start : ExitCode
+start =
+  asked = ((std::env::args_os ()).skip 1).collect () : Vec OsString
+  args  = (asked.iter ().map (\a -> a.to_string_lossy ().into_owned ())).collect () : Vec String
+  first = (args.first ()).map_or "" (\a -> a.as_str ())
+  next  = (args.get 1).map_or "" (\a -> a.as_str ())
+  | first == "--"                               = run ((asked.get (1..asked.len ())).unwrap_or (&[]))
+  | first == "-c" && args.len () == 2           = run (&[OsString::from "bash", OsString::from "-c", asked[1].clone ()])
+  | first == "filter" && args.len () == 2       =
+    | disabled ()               = crate::live::copy ()
+    | kind_named next is Some k = crate::live::filter k
+    | _                         = usage_error (&"no filter named {next}")
+  | first == "hook" && next == "pre-tool-use"   = hook ()
+  | first == "--version"                        =
+    println! \-> "vrun {env! \-> "CARGO_PKG_VERSION"}"
+    ExitCode::SUCCESS
+  | first == "--help" || first == "-h"          =
+    println! \-> "{USAGE}"
+    ExitCode::SUCCESS
+  | _                                           = usage_error "what should I run?"
+
+test "the off switch: set, and not 0"
+  assert! \-> !(off None) && !(off (Some (OsString::from ""))) && !(off (Some (OsString::from "0")))
+  assert! \-> off (Some (OsString::from "1"))

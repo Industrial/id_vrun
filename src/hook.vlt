@@ -1,0 +1,126 @@
+-- `vrun hook pre-tool-use`: Claude Code's PreToolUse hook for Bash.
+--
+-- What it emits. `cd x && cargo test` becomes
+--
+--   set -o pipefail; cd x && cargo test 2>&1 | vrun filter cargo
+--
+-- The command's own text is kept byte for byte, in place: nothing is quoted
+-- again, so nothing can be quoted wrongly. Every simple command that has a
+-- filter gets its own `2>&1 | vrun filter KIND`; the rest is not touched, so a
+-- `cd` still moves the shell. `pipefail` makes each pipeline's status the
+-- command's own (`vrun filter` always succeeds), a death by signal included.
+--
+-- Why a pipe and not `vrun -- cargo test`. Claude Code evaluates permission rules
+-- against the input a hook returns, one simple command at a time. Behind a
+-- `vrun --` the rule `Bash(git push *)` no longer matches, so a deny or ask rule
+-- would stop working. In the pipe the original command is still there, in full,
+-- for every rule, classifier and prompt.
+--
+-- It grants nothing: no permissionDecision is emitted, only updatedInput, so the
+-- normal permission flow decides. Where Bash calls are allowed one by one the
+-- added parts need their own rules: Bash(set -o pipefail) and Bash(vrun filter *).
+-- `vrun filter` runs no program.
+--
+-- It fails open: anything unexpected prints nothing, and the call runs as it was.
+
+import serde_json::{Map, Value}
+
+import crate::command::{Role, Simple, role, split}
+import crate::noise::name_of
+
+-- The command to run instead, or None to leave it alone.
+pub rewritten : &str -> Option String
+rewritten command =
+  Some parts = split command else return None
+  roles = (parts.iter ().map (\p -> role (&p.words))).collect () : Vec Role
+  blocked  = roles.contains (&Role::Blocker)
+  filtered = roles.iter ().any (\r -> matches!(r, Role::Filtered(_)))
+  | blocked || !filtered = None
+  | _                    =
+    mut out  = "set -o pipefail; ".to_string ()
+    mut from = 0 : usize
+    mut it = parts.iter ().zip (roles.iter ())
+    loop
+      Some (p, r) = it.next () else break
+      out.push_str ((command.get (from..p.end))?)
+      from := p.end
+      | r is Role::Filtered k = out.push_str (&piped p (name_of (*k)))
+    out.push_str ((command.get (from..command.len ()))?)
+    Some out
+
+piped : &Simple -> &str -> String
+piped p kind =
+  | p.merged = " | vrun filter {kind}"
+  | _        = " 2>&1 | vrun filter {kind}"
+
+-- The hook's answer to a PreToolUse payload: the JSON to print, or None to
+-- print nothing.
+pub answer : &str -> Option String
+answer payload =
+  v       = ((serde_json::from_str payload).ok ())? : Value
+  tool    = (v.get "tool_name").and_then (\t -> t.as_str ())
+  input   = ((v.get "tool_input").and_then (\t -> t.as_object ()))?
+  command = ((input.get "command").and_then (\c -> c.as_str ()))?
+  | tool != Some "Bash" = None
+  | _              =
+    better = (rewritten command)?
+    -- updatedInput replaces the whole input: every other field goes along.
+    mut changed = input.clone ()
+    changed.insert ("command".to_string ()) (Value::from better)
+    mut inner = Map::new ()
+    inner.insert ("hookEventName".to_string ()) (Value::from "PreToolUse")
+    inner.insert ("updatedInput".to_string ()) (Value::Object changed)
+    mut outer = Map::new ()
+    outer.insert ("hookSpecificOutput".to_string ()) (Value::Object inner)
+    Some ((Value::Object outer).to_string ())
+
+test "rewrites keep the command's text and add only the pipe"
+  mut it = [
+    ("cargo test", "set -o pipefail; cargo test 2>&1 | vrun filter cargo"),
+    ("cargo test 2>&1", "set -o pipefail; cargo test 2>&1 | vrun filter cargo"),
+    ("cd 'a b' && git status", "set -o pipefail; cd 'a b' && git status 2>&1 | vrun filter status"),
+    ("cargo test; echo \"exit $?\"", "set -o pipefail; cargo test 2>&1 | vrun filter cargo; echo \"exit $?\""),
+    ("git fetch\ngit log -3", "set -o pipefail; git fetch 2>&1 | vrun filter tools\ngit log -3 2>&1 | vrun filter text"),
+    ("cargo build && ./run.sh || echo no", "set -o pipefail; cargo build 2>&1 | vrun filter cargo && ./run.sh || echo no"),
+    ("git log --grep='a | b' -- \"x y\"", "set -o pipefail; git log --grep='a | b' -- \"x y\" 2>&1 | vrun filter text"),
+    ("bin/with-devenv cargo test", "set -o pipefail; bin/with-devenv cargo test 2>&1 | vrun filter cargo"),
+    ("/srv/repo/bin/with-devenv assay run .", "set -o pipefail; /srv/repo/bin/with-devenv assay run . 2>&1 | vrun filter tools"),
+    ("cd /srv/repo && bin/with-devenv moon run a:b", "set -o pipefail; cd /srv/repo && bin/with-devenv moon run a:b 2>&1 | vrun filter tools"),
+    ("cargo test \\\n  --lib", "set -o pipefail; cargo test \\\n  --lib 2>&1 | vrun filter cargo"),
+    ("git push  ", "set -o pipefail; git push 2>&1 | vrun filter tools  "),
+    ("git log --format='%an → %s'", "set -o pipefail; git log --format='%an → %s' 2>&1 | vrun filter text"),
+  ].iter ()
+  loop
+    Some (from, to) = it.next () else break
+    assert_eq! \-> (rewritten from).as_deref () \-> Some (*to) \-> "{from}"
+
+test "left alone"
+  mut it = ["ls", "echo cargo test", "cargo test | tail -5", "cargo test > log", "cargo test 2>/dev/null", "cargo test &", "cargo run", "git commit -m 'cargo test'", "cat a; cargo test", "cargo test && grep x y", "sed -n 1,5p a", "for i in 1 2; do cargo test; done", "cargo test $(x)", "echo \"$(git status)\"", "git log <<E\nE", "set +e; cargo test", "cargo test # why", "cargo test 'open", "vrun -- cargo test", "bash -c 'cargo test | tee x'", ""].iter ()
+  loop
+    Some c = it.next () else break
+    assert_eq! \-> rewritten c \-> None \-> "{c}"
+
+test "a rewritten command is left alone the second time"
+  assert_eq! \-> rewritten (&(rewritten "cargo test").expect "rewritten") \-> None
+
+test "the answer changes the command only, and decides nothing"
+  mut input = Map::new ()
+  input.insert ("command".to_string ()) (Value::from "git status")
+  input.insert ("timeout".to_string ()) (Value::from 5000)
+  input.insert ("run_in_background".to_string ()) (Value::from true)
+  mut call = Map::new ()
+  call.insert ("tool_name".to_string ()) (Value::from "Bash")
+  call.insert ("tool_input".to_string ()) (Value::Object input)
+  said = (answer (&(Value::Object call).to_string ())).expect "an answer"
+  v    = (serde_json::from_str (&said)).expect "json" : Value
+  h    = &v["hookSpecificOutput"]
+  assert_eq! \-> h["hookEventName"] \-> "PreToolUse"
+  assert! \-> (h.get "permissionDecision").is_none ()
+  assert_eq! \-> h["updatedInput"]["command"] \-> "set -o pipefail; git status 2>&1 | vrun filter status"
+  assert_eq! \-> h["updatedInput"]["timeout"] \-> 5000
+  assert_eq! \-> h["updatedInput"]["run_in_background"] \-> true
+
+test "fails open: no answer to anything it cannot read"
+  assert_eq! \-> answer "" \-> None
+  assert_eq! \-> answer "not json" \-> None
+  assert_eq! \-> answer "[]" \-> None

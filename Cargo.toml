@@ -1,0 +1,53 @@
+[package]
+name = "id_vrun"
+version = "0.1.0"
+edition = "2024"
+authors = ["Industrial"]
+description = "Run a command and print its output without the noise: progress and passes folded into counts, every error kept, the raw output one path away. Written in Voltaic on id_effect"
+license = "MIT"
+repository = "https://github.com/Industrial/id_vrun"
+homepage = "https://github.com/Industrial/id_vrun"
+readme = "README.md"
+keywords = ["cli", "output", "filter", "agents", "voltaic"]
+categories = ["command-line-utilities"]
+# The crate is the Rust and Voltaic sources; the Nix and devenv files are for
+# the repository, not for crates.io.
+include = [
+  "src/**",
+  "tests/**",
+  "build.rs",
+  "Cargo.toml",
+  "Cargo.lock",
+  "README.md",
+  "LICENSE",
+  "CHANGELOG.md",
+]
+
+build = "build.rs"
+
+[dependencies]
+# One id_effect version per build (types do not unify across versions): pinned exactly.
+id_effect = { version = "=0.13.0", default-features = false }
+libc = "0.2"
+regex = "1"
+serde_json = { version = "1", features = ["preserve_order"] }
+tokio = { version = "1", features = ["fs", "io-util", "process", "signal", "time"] }
+
+[dev-dependencies]
+proptest = "1"
+
+# Voltaic as a library: build.rs compiles src/*.vlt to Rust. The published
+# crates ship their generated Rust, so no voltaic binary or bootstrap is needed.
+# Pinned exactly: the compiler decides what this tool keeps. Bump deliberately
+# and re-run the tests.
+[build-dependencies]
+voltaic-driver = "=3.1.0"
+voltaic-diag = "=3.1.0"
+
+[lib]
+name = "id_vrun"
+path = "src/lib.rs"
+
+[[bin]]
+name = "vrun"
+path = "src/main.rs"
