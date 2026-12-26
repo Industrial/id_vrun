@@ -13,6 +13,8 @@
 import std::io::Write
 import std::panic::{AssertUnwindSafe, catch_unwind}
 import std::process::ExitCode
+import std::sync::Arc
+import std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering}
 
 import id_effect::{Effect, HNil, Never, Stream, sync}
 
@@ -35,12 +37,17 @@ pub data Session
   spill   (Option Spill)
   partial (Vec u8)
   secs    u64
-  quiet   u64
-  -- stdout is gone: nobody reads what we print.
-  pub shut bool
+  shared  (Arc Shared)
 
-pub session : Kind -> Session
-session kind =
+-- What the session and its sources know of each other: how often the pipe had
+-- something to read, and whether stdout is gone (nobody reads what we print).
+@derive Debug Default
+pub data Shared
+  reads AtomicU64
+  shut  AtomicBool
+
+pub session : Kind -> Arc Shared -> Session
+session kind shared =
   spill = (create ()).ok ()
   path  = spill.as_ref ().map (\s -> s.path.to_string_lossy ().into_owned ())
   Session {
@@ -48,16 +55,15 @@ session kind =
     spill,
     partial = Vec::new (),
     secs = 0,
-    quiet = 0,
-    shut = false,
+    shared,
   }
 
 say : &mut Session -> &[u8] -> ()
 say s bytes =
-  | !(bytes.is_empty ()) && !s.shut =
+  | !(bytes.is_empty ()) && !(s.shared.shut.load Ordering::SeqCst) =
     mut out = (std::io::stdout ()).lock ()
     | (out.write_all bytes).and_then (\_ -> out.flush ()) is Err _ =
-      s.shut := true
+      s.shared.shut.store true Ordering::SeqCst
   ()
 
 -- One line through the engine. A defect in the filter must not cost output:
@@ -104,13 +110,11 @@ pub step : Session -> Event -> Session
 step start event =
   mut s = start
   | event is Event::Bytes b =
-    s.quiet := 0
     | s.spill.as_mut () is Some file = append file (&b)
     s.partial.extend_from_slice (&b)
     lines (&mut s)
   | event is Event::Tick    =
     s.secs += 1
-    s.quiet += 1
     secs = s.secs
     out  = tick (&mut s.engine) secs
     say (&mut s) (out.as_bytes ())
@@ -136,25 +140,31 @@ close done =
     | file.partial = say (&mut s) b"[vrun] the raw output file is incomplete: it is full or could not be written\n"
   ()
 
--- The session over a stream of events, up to End.
-pub drive : Kind -> Stream Event Never HNil -> Effect () Never HNil
-drive kind events =
-  live = events.take_while (\e -> *e != Event::End)
-  (live.run_fold_effect (session kind) (move \s e -> sync (move \-> step s e))).map close
+-- The session over a stream of events, up to End or until stdout is gone.
+pub drive : Kind -> Arc Shared -> Stream Event Never HNil -> Effect () Never HNil
+drive kind shared events =
+  ours = Arc::clone (&shared)
+  live = events.take_while (move \e -> *e != Event::End && !(shared.shut.load Ordering::SeqCst))
+  (live.run_fold_effect (session kind ours) (move \s e -> sync (move \-> step s e))).map close
 
 rust """
   /// Bytes as they arrive on fd (a pipe), then End.
-  fn bytes(fd: std::os::fd::OwnedFd) -> Stream<Event, Never, HNil> {
+  fn bytes(fd: std::os::fd::OwnedFd, shared: Arc<Shared>) -> Stream<Event, Never, HNil> {
       let file = tokio::fs::File::from_std(std::fs::File::from(fd));
-      Stream::unfold_effect(Some(file), |source| {
+      Stream::unfold_effect(Some(file), move |source| {
+          let shared = Arc::clone(&shared);
           id_effect::from_async(move || async move {
               use tokio::io::AsyncReadExt;
+              // Nobody is listening any more: close the pipe, and the command finds out
+              // the way it would have, by SIGPIPE.
+              let source = source.filter(|_| !shared.shut.load(Ordering::SeqCst));
               let Some(mut file) = source else {
                   return Ok(None);
               };
               let mut buf = vec![0u8; 64 * 1024];
               Ok(match file.read(&mut buf).await {
                   Ok(n) if n > 0 => {
+                      shared.reads.fetch_add(1, Ordering::SeqCst);
                       buf.truncate(n);
                       Some((Event::Bytes(buf), Some(file)))
                   }
@@ -164,13 +174,16 @@ rust """
       })
   }
 
-  /// A tick a second; End instead once gone has held for two in a row.
-  fn ticks(gone: impl FnMut() -> bool + Send + 'static) -> Stream<Event, Never, HNil> {
-      Stream::unfold_effect((gone, 0u8), |(mut gone, held)| {
+  /// A tick a second. End instead once the command is gone and the pipe has been quiet
+  /// for a tick, or, if something left behind goes on talking, after five.
+  fn ticks(gone: impl FnMut() -> bool + Send + 'static, shared: Arc<Shared>) -> Stream<Event, Never, HNil> {
+      Stream::unfold_effect((gone, shared, 0u64, 0u8), |(mut gone, shared, before, held)| {
           id_effect::sleep(std::time::Duration::from_secs(1)).map(move |()| {
+              let now = shared.reads.load(Ordering::SeqCst);
               let held = if gone() { held + 1 } else { 0 };
-              let event = if held >= 2 { Event::End } else { Event::Tick };
-              Some((event, (gone, held)))
+              let over = held >= 2 && now == before || held >= 5;
+              let event = if over { Event::End } else { Event::Tick };
+              Some((event, (gone, shared, now, held)))
           })
       })
   }
@@ -187,7 +200,7 @@ rust """
   /// Every signal of FORWARDED this process gets, handed to on: a Stop for
   /// the ones that end a command, nothing printed for the others.
   fn signals(on: impl Fn(libc::c_int) + Send + Sync + 'static) -> Stream<Event, Never, HNil> {
-      let on = std::sync::Arc::new(on);
+      let on = Arc::new(on);
       let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
       for number in FORWARDED {
           let kind = tokio::signal::unix::SignalKind::from_raw(number);
@@ -203,7 +216,7 @@ rust """
           }
       }
       Stream::unfold_effect(rx, move |mut rx| {
-          let on = std::sync::Arc::clone(&on);
+          let on = Arc::clone(&on);
           id_effect::from_async(move || async move {
               loop {
                   match rx.recv().await {
@@ -233,9 +246,14 @@ rust """
   /// events to one bounded queue: whichever has something is heard first
   /// (Stream::merge alternates, so a source with nothing to say would block the
   /// others), and a slow reader of ours slows the command, not our memory.
-  fn run_on(rt: &tokio::runtime::Runtime, kind: Kind, sources: Vec<Stream<Event, Never, HNil>>) {
+  fn run_on(
+      rt: &tokio::runtime::Runtime,
+      kind: Kind,
+      shared: Arc<Shared>,
+      sources: Vec<Stream<Event, Never, HNil>>,
+  ) {
       let exec = id_effect::TokioExecutor::new(rt.handle().clone());
-      let fibers = id_effect::Runtime::from_executor(std::sync::Arc::new(exec));
+      let fibers = id_effect::Runtime::from_executor(Arc::new(exec));
       let queue = id_effect::Queue::bounded(16);
       for source in sources {
           let to = queue.clone();
@@ -243,8 +261,11 @@ rust """
       }
       // On a worker, inside the runtime: block_on polls its root on this thread,
       // where there is no reactor for the pipe.
-      let fiber = fibers.fork(drive(kind, Stream::from_queue(queue)));
+      let fiber = fibers.fork(drive(kind, Arc::clone(&shared), Stream::from_queue(queue.clone())));
       fibers.block_on(fiber.join());
+      // Sources still waiting to be heard are let go; bytes sees shut and closes the pipe.
+      shared.shut.store(true, Ordering::SeqCst);
+      fibers.block_on(queue.shutdown::<Never, HNil>());
   }
 
   /// The processes on the other end of our stdin: the shell's other children whose
@@ -315,16 +336,29 @@ rust """
       let shell = std::os::unix::process::parent_id();
       let me = std::process::id();
       let mut before = writers(shell, me);
+      let stopped = Arc::new(AtomicBool::new(false));
+      let asked = Arc::clone(&stopped);
       let gone = move || {
           if before.is_empty() {
               before = writers(shell, me);
           }
-          !before.is_empty() && before.iter().all(|pid| ended(*pid))
+          let over = !before.is_empty() && before.iter().all(|pid| ended(*pid));
+          over || stopped.load(Ordering::SeqCst)
       };
-      // The signal went to the command too; it ends the pipe, not us.
-      let sources = vec![bytes(stdin), ticks(gone), signals(|_| ())];
+      // A signal normally went to the whole pipeline: what the command still says is
+      // read to its end. If only we got it, a few seconds are enough.
+      let shared = Arc::new(Shared::default());
+      let sources = vec![
+          bytes(stdin, Arc::clone(&shared)),
+          ticks(gone, Arc::clone(&shared)),
+          signals(move |number| {
+              if number != libc::SIGUSR1 && number != libc::SIGUSR2 {
+                  asked.store(true, Ordering::SeqCst);
+              }
+          }),
+      ];
       drop(guard);
-      run_on(&rt, kind, sources);
+      run_on(&rt, kind, shared, sources);
       // A read may still be parked on a pipe someone keeps open.
       rt.shutdown_background();
       ExitCode::SUCCESS
@@ -344,7 +378,6 @@ rust """
       program: &std::ffi::OsStr,
       args: &[std::ffi::OsString],
   ) -> std::io::Result<std::process::ExitStatus> {
-      use std::sync::atomic::{AtomicBool, Ordering};
       let rt = runtime()?;
       let guard = rt.enter();
       let (reader, writer) = std::io::pipe()?;
@@ -352,8 +385,8 @@ rust """
       command.args(args).stdout(writer.try_clone()?).stderr(writer);
       // Handlers first: a signal between the spawn and the handler would kill us
       // and leave the child running.
-      let target = std::sync::Arc::new(std::sync::atomic::AtomicI32::new(0));
-      let pid = std::sync::Arc::clone(&target);
+      let target = Arc::new(AtomicI32::new(0));
+      let pid = Arc::clone(&target);
       // Ctrl-C on a terminal reaches the child by itself.
       let terminal = std::io::IsTerminal::is_terminal(&std::io::stdin());
       let forwarded = signals(move |number| {
@@ -368,21 +401,22 @@ rust """
       // Drops our copies of the pipe's write end.
       drop(command);
       target.store(child.id().map_or(0, |id| id as i32), Ordering::SeqCst);
-      let gone = std::sync::Arc::new(AtomicBool::new(false));
-      let flag = std::sync::Arc::clone(&gone);
+      let gone = Arc::new(AtomicBool::new(false));
+      let flag = Arc::clone(&gone);
       let waiter = rt.spawn(async move {
           let status = child.wait().await;
           target.store(0, Ordering::SeqCst);
           flag.store(true, Ordering::SeqCst);
           status
       });
+      let shared = Arc::new(Shared::default());
       let sources = vec![
-          bytes(reader.into()),
-          ticks(move || gone.load(Ordering::SeqCst)),
+          bytes(reader.into(), Arc::clone(&shared)),
+          ticks(move || gone.load(Ordering::SeqCst), Arc::clone(&shared)),
           forwarded,
       ];
       drop(guard);
-      run_on(&rt, kind, sources);
+      run_on(&rt, kind, shared, sources);
       let status = rt.block_on(waiter).map_err(std::io::Error::other)?;
       rt.shutdown_background();
       status
