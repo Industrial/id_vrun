@@ -15,6 +15,10 @@ tools kept on each other's latest releases by
 | `src/hook.vlt` | Pure: Claude Code's PreToolUse hook |
 | `src/spill.vlt` | The raw output's private file and its retention |
 | `src/live.vlt` | Pipes, signals, the child process, the event loop; the only file that touches them |
+| `src/ports.vlt` | `vrun mcp`'s capabilities: Guard, Procs, Clock |
+| `src/jobs.vlt` | Pure: `vrun mcp`'s decisions: arguments, the scope, the filter, the guard's answer, reports |
+| `src/serve.vlt` | `vrun mcp`'s tools and wire over the capabilities; tested on in-memory ones |
+| `src/host.vlt` | The live capabilities (vctx, processes, clock) and the stdio loop |
 | `src/app.vlt` | The command line and the off switch |
 | `src/lib.rs`, `src/main.rs`, `tests/suite.rs` | `include!`s of the generated Rust, and the entry point |
 | `tests/fixtures`, `tests/golden` | Real tool outputs, and what the filter makes of them |

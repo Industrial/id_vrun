@@ -134,6 +134,65 @@ with another that rewrites the same commands (`lean-ctx hook rewrite` does).
 `VRUN_DISABLED=1` in the session's environment turns the hook and the filter off, for
 a sandbox profile that recognises commands by their text.
 
+## MCP server: `vrun mcp`
+
+`vrun mcp` is an MCP server on stdio (JSON-RPC 2.0, one message per line). It is
+meant to take over from Claude Code's Bash, Monitor and TaskStop tools:
+
+| Tool | Does |
+|---|---|
+| `run {command, cwd?, timeout_s?, background?, memory_max?}` | runs `bash -c command`, answers its output through the filter the hook would pick |
+| `jobs` | the background jobs: number, state, seconds, command |
+| `wait {id, timeout_s?}` | waits for a job, then answers as `run` does |
+| `output {id, tail?}` | what a job printed so far (folded, or the last `tail` lines), its report once it ended |
+| `kill {id}` | SIGTERM to the job's process group, SIGKILL two seconds later, then its report |
+
+```json
+{"mcpServers": {"vrun": {"command": "vrun", "args": ["mcp"]}}}
+```
+
+**What it answers.** The output as `vrun --` would print it: noise left out and counted,
+the raw file named whenever something was. A command that exits 0 gets nothing else, as
+under the Bash tool. Any other gets a first line `exit N` with its duration (`exit 1 3s`),
+no longer than the Bash tool's `Exit code N`; a timeout or a kill says so
+(`timed out after 120s; killed by signal 15`). `timeout_s` is 120 unless asked, 600 at
+most, as for Bash. With nothing left out the raw file is deleted: the answer is all of it.
+
+**Memory.** Every command runs as
+`systemd-run --user --scope -q --slice=agents.slice -p MemoryMax=<memory_max> -p MemorySwapMax=0 -- bash -c …`
+(default 8G), so one command cannot take the host's memory. Without systemd-run nothing runs.
+
+**Credentials.** Before a command runs, `vctx hook pre-tool-use --rewrite` judges it as if
+it were a Bash call (same payload, same policy, same rewrites; `cat a` runs as
+`vctx read a`). A denial, an `ask`, a failing or missing vctx, or an answer that is not
+JSON refuses the call: it fails closed. A refusal is an error result naming the reason.
+
+**Jobs.** Each tool call is answered by its own fiber, so a long `run` does not hold up
+`jobs` or another `run`. A command's output goes straight into its raw file, so a
+background job never stalls on a full pipe. When stdin closes, every job still running
+gets SIGTERM, and calls still waiting are answered before the server exits.
+
+### Permissions: why Bash cannot simply be retired yet
+
+Claude Code's permission rules match Bash calls by their command text
+(`Bash(git push *)`), one simple command at a time. For an MCP tool they match only
+the tool's name (`mcp__vrun__run`): the arguments are invisible to them. Allowing
+`mcp__vrun__run` therefore allows every command, and every deny or ask rule on Bash
+stops applying. The vctx guard covers credentials, not "never `git push --force`".
+
+So retiring Bash needs a permission story of its own. The design this server is built
+for (not done here, and no settings are changed by it):
+
+1. **Rules move into vrun.** A rules file (allow, ask, deny; the same `Bash(…)` patterns,
+   so existing settings can be copied) is read by `vrun mcp` and matched against each
+   simple command with the hook's own `split`, as Claude Code does. Deny refuses.
+2. **Ask goes back to the human.** MCP elicitation (`elicitation/create`) asks the user
+   to approve one command; a client without elicitation gets a refusal that says which
+   rule asked, so the agent can fall back to Bash for that one command.
+3. **Until then, Bash stays.** `mcp__vrun__run` is allowed only where Bash is allowed
+   whole (sandboxed or bypass sessions); everywhere else Bash and its rules stay, and
+   the vrun hook keeps folding its output.
+
 ## Measured
 
 Characters printed, 2026-12-26, against lean-ctx 3.9.18 (`lean-ctx -c`). *Facts* are the
@@ -169,6 +228,19 @@ How often the hook gets to act is another matter. Of the same 32,660 calls only 
 shape it rewrites: of the 8,219 that name a program with a filter, 95% were piped into
 `grep`, `tail` or `head`, or redirected, and those pass through untouched. Agents used to
 trimming output themselves have to be told that they no longer need to.
+
+`vrun mcp`'s `run` against the Bash tool, 2026-12-30, bytes of the text the agent reads
+(Bash: the output, plus its `Exit code N` line when the command failed):
+
+| Command | Bash | `run` | saved |
+|---|---:|---:|---:|
+| `cargo test` (1 of 61 fails) | 3040 | 1349 | 55% |
+| `git log -20` (dotfiles, 17.7 KB) | 17701 | 12814 | 27% (over the cap) |
+| `nix build` (builder fails) | 507 | 501 | 1% |
+| `ls -la` (16.7 KB) | 16706 | 12087 | 27% (over the cap) |
+| `cargo test` (60 pass) | 2145 | 460 | 78% |
+
+A call (guard, scope, `true`, the server started from cold) takes 40 to 50 ms.
 
 ## Development
 
