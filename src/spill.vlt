@@ -144,3 +144,19 @@ test "the file and its directory are private, hold the bytes, and can be discard
   discard (&s)
   assert! \-> !(s.path.exists ())
   (std::fs::remove_dir_all (&dir)).ok ()
+
+test "a new run deletes the expired raw files, and only regular *.log files"
+  dir   = (std::env::temp_dir ()).join (format! \-> "vrun-prune-{std::process::id ()}")
+  (std::fs::remove_dir_all (&dir)).ok ()
+  (std::fs::create_dir_all (dir.join "old.log")).expect "a directory named like a log"
+  long_ago = SystemTime::now () - KEEP_AGE * 2
+  stale    = (File::create (dir.join "stale.log")).expect "stale"
+  (stale.set_modified long_ago).expect "aged"
+  other    = (File::create (dir.join "stale.txt")).expect "other"
+  (other.set_modified long_ago).expect "aged"
+  (File::create (dir.join "fresh.log")).expect "fresh"
+  s = (create_in (&dir)).expect "created"
+  assert! \-> !((dir.join "stale.log").exists ())
+  assert! \-> (dir.join "stale.txt").exists () && (dir.join "fresh.log").exists ()
+  assert! \-> (dir.join "old.log").is_dir () && s.path.exists ()
+  (std::fs::remove_dir_all (&dir)).ok ()

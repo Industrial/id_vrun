@@ -253,3 +253,30 @@ test "a filter that is the only one stopped does not go on for ever"
   assert! \-> (out (&o)).starts_with "[vrun] " \-> "{out (&o)}"
   assert! \-> since.elapsed () < Duration::from_secs 20
   gone "alone"
+
+-- A usage error: exit 2, and what went wrong on stderr above the usage.
+usage_failure : &[&str] -> String
+usage_failure args =
+  o = vrun "usage" args
+  assert_eq! \-> o.status.code () \-> Some 2
+  (String::from_utf8_lossy (&o.stderr)).into_owned ()
+
+test "the command line: --version, --help, and what it cannot run"
+  o = vrun "usage" (&["--version"])
+  assert_eq! \-> (o.status.code (), out (&o)) \-> (Some 0, format! \-> "vrun {env! \-> "CARGO_PKG_VERSION"}\n")
+  o = vrun "usage" (&["--help"])
+  assert! \-> o.status.success () && (out (&o)).starts_with "usage: vrun -- CMD"
+  o = vrun "usage" (&["-h"])
+  assert! \-> o.status.success () && (out (&o)).starts_with "usage: vrun -- CMD"
+  assert! \-> (usage_failure (&[])).starts_with "vrun: what should I run?\nusage: vrun"
+  assert! \-> (usage_failure (&["--"])).starts_with "vrun: no command\nusage: vrun"
+  assert! \-> (usage_failure (&["filter", "nope"])).starts_with "vrun: no filter named nope\nusage: vrun"
+  gone "usage"
+
+test "the hook says nothing when vrun is not on PATH"
+  mut c = command "nopath" VRUN
+  c.env_remove "PATH"
+  c.args (&["hook", "pre-tool-use"])
+  o = (c.output ()).expect "vrun runs"
+  assert_eq! \-> (o.status.code (), out (&o)) \-> (Some 0, String::new ())
+  gone "nopath"

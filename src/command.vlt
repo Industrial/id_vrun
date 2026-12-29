@@ -359,17 +359,17 @@ kinds commands want =
   ()
 
 test "programs and subcommands a filter exists for"
-  kinds (&["cargo test", "cargo +nightly build --release", "cargo --manifest-path x/Cargo.toml clippy", "cargo nextest run -p a", "cargo t"]) (Some Kind::Cargo)
+  kinds (&["cargo test", "cargo +nightly build --release", "cargo --manifest-path x/Cargo.toml clippy", "cargo nextest run -p a", "cargo t", "cargo-nextest run"]) (Some Kind::Cargo)
   kinds (&["nix build .#x -L", "nix flake check", "nix flake show", "nix --option cores 4 build", "nix eval .#a", "assay run .", "prek run -a", "prek", "moon run a:b", "git push", "git -C /x fetch origin", "git pull --rebase", "nix-build"]) (Some Kind::Tools)
   kinds (&["git status", "git -C /x status -s"]) (Some Kind::Status)
   kinds (&["git log -5", "git --no-pager diff --stat", "git show HEAD"]) (Some Kind::Text)
   kinds (&["gh run watch 12", "gh pr checks 3 --watch"]) (Some Kind::Watch)
 
 test "everything else has none"
-  kinds (&["cargo run", "cargo", "cargo build --message-format=json", "git commit -m x", "git add -p", "git status -z", "git", "nix develop", "nix run .#x", "nix flake update", "gh pr checks 3", "gh run view 1", "assay discover .", "ls", "python x.py", "env", "timeout 5", "", "devenv shell", "command -v cargo"]) None
+  kinds (&["cargo run", "cargo", "cargo build --message-format=json", "git commit -m x", "git add -p", "git status -z", "git", "nix develop", "nix run .#x", "nix flake update", "gh pr checks 3", "gh run view 1", "assay discover .", "ls", "python x.py", "env", "timeout 5", "", "devenv shell", "command -v cargo", "bash x.sh", "sh --rc x"]) None
 
 test "wrappers are seen through"
-  kinds (&["bin/with-devenv cargo test", "devenv shell -- cargo test", "nix develop .#x -c cargo test", "nix shell nixpkgs#cargo --command cargo build", "env -u B A=1 cargo test", "A=1 B=2 cargo test", "timeout 60 cargo test", "timeout -k 5 60 bin/with-devenv cargo test", "nice -n 19 cargo build", "command cargo test", "/nix/store/x/bin/cargo test", "direnv exec . cargo test"]) (Some Kind::Cargo)
+  kinds (&["bin/with-devenv cargo test", "devenv shell -- cargo test", "nix develop .#x -c cargo test", "nix shell nixpkgs#cargo --command cargo build", "env -u B A=1 cargo test", "A=1 B=2 cargo test", "timeout 60 cargo test", "timeout -k 5 60 bin/with-devenv cargo test", "nice -n 19 cargo build", "stdbuf -o L cargo test", "command cargo test", "/nix/store/x/bin/cargo test", "direnv exec . cargo test"]) (Some Kind::Cargo)
 
 @cfg test
 script : &str -> Option Kind
@@ -407,6 +407,8 @@ test "split: anything else is refused"
     assert_eq! \-> split l \-> None \-> "{l}"
   assert_eq! \-> split (&["a $", open, "X:=1", shut].concat ()) \-> None
   assert! \-> (split (&["a $", open, "X", shut].concat ())).is_some ()
+  assert_eq! \-> split (&("a ".repeat (LONGEST / 2 + 1))) \-> None
+  assert_eq! \-> split "a \u{0} b" \-> None
 
 test "a quoted or escaped separator is part of a word"
   one = split "git log --grep='a && b; c | d' \"x > y\" a\\;b"
