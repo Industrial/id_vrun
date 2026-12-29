@@ -1,0 +1,60 @@
+-- The capabilities `vrun mcp` touches the world through: the credential guard,
+-- processes and their raw files, and time. Each is a trait whose methods
+-- return an Effect, held as `Arc dyn` in `Ports`. `host.vlt` has the live ones;
+-- `serve.vlt`'s tests run the whole server on in-memory ones.
+
+import std::sync::Arc
+
+import id_effect::{Effect, Never}
+
+-- How a command ended: its exit code, or the signal that killed it.
+@derive Debug Clone Copy PartialEq Eq
+pub data Ended
+  = Code i32
+  | Signal i32
+
+-- The credential guard's word on a command: the command to run (perhaps
+-- rewritten), or why it is refused.
+@derive Debug Clone PartialEq Eq
+pub data Judged
+  = Allowed String
+  | Refused String
+
+-- One command to start: its argv, the directory it runs in, and a tag that
+-- names its raw file.
+@derive Debug Clone PartialEq Eq
+pub data Launch
+  pub argv (Vec String)
+  pub cwd  String
+  pub tag  String
+
+-- A started command: its process id, and the raw file its stdout and stderr
+-- both go to.
+@derive Debug Clone PartialEq Eq
+pub data Spawned
+  pub pid u32
+  pub log String
+
+-- The policy a command is judged by before it runs.
+pub class Guard
+  judge : &Self -> String -> String -> Effect Judged Never
+
+-- Processes: start one, ask whether it ended, signal its process group, and
+-- read or delete its raw file.
+pub class Procs
+  spawn : &Self -> Launch -> Effect (Result Spawned String) Never
+  poll : &Self -> u32 -> Effect (Option Ended) Never
+  signal : &Self -> u32 -> i32 -> Effect () Never
+  read : &Self -> String -> Effect String Never
+  forget : &Self -> String -> Effect () Never
+
+-- Milliseconds since some fixed moment, and a pause.
+pub class Clock
+  now : &Self -> Effect u64 Never
+  sleep : &Self -> u64 -> Effect () Never
+
+@derive Clone
+pub data Ports
+  pub guard (Arc (dyn Guard + Send + Sync))
+  pub procs (Arc (dyn Procs + Send + Sync))
+  pub clock (Arc (dyn Clock + Send + Sync))

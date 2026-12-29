@@ -1,0 +1,355 @@
+-- The live capabilities of `vrun mcp`, and its stdio loop.
+--
+-- The guard is `vctx hook pre-tool-use --rewrite`, given the command as a Bash
+-- call: the same policy and the same rewrites as the Claude Code Bash hook.
+-- A command's stdout and stderr both go straight into its raw file (no pipe,
+-- so a background job never stalls on a full one), in its own process group
+-- so that a signal reaches everything it started.
+--
+-- The loop reads one request at a time; each tool call is a fiber of its own,
+-- so a long `run` does not hold up `jobs` or a second `run`. Answers go out
+-- whole, one line each, in the order they are ready.
+
+import std::collections::HashMap
+import std::io::{BufRead, Write}
+import std::process::{Child, ExitCode, Stdio}
+import std::sync::{Arc, Mutex, PoisonError}
+import std::time::{Duration, Instant}
+
+import id_effect::{Effect, FiberHandle, Never, Runtime, Schedule, Stream, sync}
+
+import crate::jobs::{payload_of, verdict_of}
+import crate::ports::{Clock, Ended, Guard, Judged, Launch, Ports, Procs, Spawned}
+import crate::serve::{Incoming, Server, answering, incoming, server_of, stop_all}
+import crate::spill::{create_tagged, handle, state_dir}
+
+-- The guard: the vctx program, found on PATH unless named.
+pub data LiveGuard
+  pub program String
+
+instance Guard LiveGuard
+  judge : &Self -> String -> String -> Effect Judged Never
+  judge it command cwd =
+    program = it.program.clone ()
+    sync (move \-> guarded (&program) (&command) (&cwd))
+
+-- The processes this server started and has not seen end.
+pub data LiveProcs
+  pub children (Arc (Mutex (HashMap u32 Child)))
+  pub dir      (Option std::path::PathBuf)
+
+instance Procs LiveProcs
+  spawn : &Self -> Launch -> Effect (Result Spawned String) Never
+  spawn it launch =
+    children = Arc::clone (&it.children)
+    dir      = it.dir.clone ()
+    sync (move \-> spawned (&children) (dir.as_deref ()) (&launch))
+  poll : &Self -> u32 -> Effect (Option Ended) Never
+  poll it pid =
+    children = Arc::clone (&it.children)
+    sync (move \-> polled (&children) pid)
+  signal : &Self -> u32 -> i32 -> Effect () Never
+  signal it pid number =
+    children = Arc::clone (&it.children)
+    sync (move \-> signalled (&children) pid number)
+  read : &Self -> String -> Effect String Never
+  read it log = sync (move \-> ((std::fs::read (&log)).map (\b -> (String::from_utf8_lossy (&b)).into_owned ())).unwrap_or_default ())
+  forget : &Self -> String -> Effect () Never
+  forget it log = sync (move \-> dropped (&log))
+
+dropped : &str -> ()
+dropped log =
+  (std::fs::remove_file log).ok ()
+  ()
+
+pub data LiveClock
+  pub origin Instant
+
+instance Clock LiveClock
+  now : &Self -> Effect u64 Never
+  now it =
+    origin = it.origin
+    sync (move \-> (u64::try_from (origin.elapsed ().as_millis ())).unwrap_or (u64::MAX))
+  sleep : &Self -> u64 -> Effect () Never
+  sleep it pause = id_effect::sleep (Duration::from_millis pause)
+
+-- The live capabilities, the guard being `program`.
+pub live_ports : &str -> Ports
+live_ports program = Ports {
+  guard = Arc::new (LiveGuard {
+    program = program.to_string (),
+  }),
+  procs = Arc::new (LiveProcs {
+    children = Arc::new (Mutex::new (HashMap::new ())),
+    dir = state_dir (),
+  }),
+  clock = Arc::new (LiveClock {
+    origin = Instant::now (),
+  }),
+}
+
+-- One answer line on stdout, whole.
+said : String -> ()
+said text =
+  mut line = text
+  line.push '\n'
+  mut out = (std::io::stdout ()).lock ()
+  (out.write_all (line.as_bytes ())).ok ()
+  out.flush ().ok ()
+  ()
+
+-- The calls still being answered.
+type Pending = Arc (Mutex (Vec (FiberHandle () Never)))
+
+-- One request: false once stdin has ended. A tool call is a fiber of its own,
+-- kept in `pending` until it is done.
+heard : &Server -> &Runtime -> &Pending -> bool
+heard srv fibers pending =
+  mut line = String::new ()
+  read     = ((std::io::stdin ()).lock ()).read_line (&mut line)
+  | read.is_err () || read.is_ok_and (\n -> n == 0) = false
+  | _                                               =
+    | incoming (&line) is Incoming::Said s           = said s
+    | incoming (&line) is Incoming::Call id name args =
+      fiber    = fibers.fork ((answering (srv.clone ()) id name args).map (\s -> said s))
+      mut held = pending.lock ().unwrap_or_else PoisonError::into_inner
+      held.retain (\f -> !(f.is_done ()))
+      held.push fiber
+    | _                                               = ()
+    true
+
+step : Server -> Arc Runtime -> Pending -> Effect bool Never
+step srv fibers pending = sync (move \-> heard (&srv) (&fibers) (&pending))
+
+-- The server on `ports` until stdin ends. Then every job still running is
+-- sent SIGTERM, which ends the calls waiting on them, and every call still
+-- being answered is answered before the server exits.
+pub serve : Ports -> String -> ExitCode
+serve ports cwd =
+  Ok rt = runtime () else return ExitCode::from 1
+  fibers  = Arc::new (Runtime::from_executor (Arc::new (id_effect::TokioExecutor::new (rt.handle ().clone ()))))
+  srv     = server_of ports cwd
+  pending = Arc::new (Mutex::new (Vec::new ())) : Pending
+  loop_srv = srv.clone ()
+  loop_rt  = Arc::clone (&fibers)
+  loop_pen = Arc::clone (&pending)
+  _served  = fibers.block_on (Effect::repeat (move \-> step (loop_srv.clone ()) (Arc::clone (&loop_rt)) (Arc::clone (&loop_pen))) ((Schedule::forever ()).while_input (\more -> *more)))
+  _stopped = fibers.block_on (stop_all srv)
+  calls    = std::mem::take (&mut *(pending.lock ().unwrap_or_else PoisonError::into_inner))
+  _joined  = fibers.block_on ((Stream::from_iterable calls).run_for_each (\f -> f.join ()))
+  rt.shutdown_background ()
+  ExitCode::SUCCESS
+
+-- `vrun mcp`: the server in this directory, judged by the vctx on PATH.
+pub mcp : ExitCode
+mcp =
+  cwd = ((std::env::current_dir ()).map (\d -> d.to_string_lossy ().into_owned ())).unwrap_or (.to_string "/")
+  serve (live_ports "vctx") cwd
+
+rust """
+  fn runtime() -> std::io::Result<tokio::runtime::Runtime> {
+      tokio::runtime::Builder::new_multi_thread()
+          .worker_threads(4)
+          .enable_all()
+          .build()
+  }
+
+  /// The vctx hook's word on `command`. Not there, failing, or unreadable: refused.
+  fn guarded(program: &str, command: &str, cwd: &str) -> Judged {
+      let child = std::process::Command::new(program)
+          .args(["hook", "pre-tool-use", "--rewrite"])
+          .stdin(Stdio::piped())
+          .stdout(Stdio::piped())
+          .stderr(Stdio::piped())
+          .spawn();
+      let mut child = match child {
+          Ok(child) => child,
+          Err(e) => {
+              return Judged::Refused(format!(
+                  "the credential guard ({program} hook pre-tool-use) did not start: {e}. vrun runs nothing it cannot judge. Refused (fail closed)."
+              ));
+          }
+      };
+      if let Some(mut input) = child.stdin.take() {
+          let _ = input.write_all(payload_of(command, cwd).as_bytes());
+      }
+      match child.wait_with_output() {
+          Ok(out) => verdict_of(
+              out.status.code(),
+              &String::from_utf8_lossy(&out.stdout),
+              &String::from_utf8_lossy(&out.stderr),
+              command,
+          ),
+          Err(e) => Judged::Refused(format!("the credential guard did not answer: {e}. Refused (fail closed).")),
+      }
+  }
+
+  /// Start `launch` with stdout and stderr in a new raw file, in a process group of its own.
+  fn spawned(children: &Mutex<HashMap<u32, Child>>, dir: Option<&std::path::Path>, launch: &Launch) -> Result<Spawned, String> {
+      use std::os::unix::process::CommandExt;
+      let (program, args) = launch.argv.split_first().ok_or("an empty command")?;
+      let dir = dir.ok_or("neither XDG_STATE_HOME nor HOME is set, so there is no place for the raw output")?;
+      let spill = create_tagged(dir, &launch.tag).map_err(|e| format!("the raw output file: {e}"))?;
+      let out = handle(&spill).map_err(|e| format!("the raw output file: {e}"))?;
+      let err = handle(&spill).map_err(|e| format!("the raw output file: {e}"))?;
+      let child = std::process::Command::new(program)
+          .args(args)
+          .current_dir(&launch.cwd)
+          .stdin(Stdio::null())
+          .stdout(out)
+          .stderr(err)
+          .process_group(0)
+          .spawn();
+      let log = spill.path.to_string_lossy().into_owned();
+      match child {
+          Ok(child) => {
+              let pid = child.id();
+              children.lock().unwrap_or_else(PoisonError::into_inner).insert(pid, child);
+              Ok(Spawned { pid, log })
+          }
+          Err(e) => {
+              let _ = std::fs::remove_file(&log);
+              Err(format!("{program}: {e}"))
+          }
+      }
+  }
+
+  /// How the child ended, once it has; reaped then. A pid that is not ours has ended.
+  fn polled(children: &Mutex<HashMap<u32, Child>>, pid: u32) -> Option<Ended> {
+      use std::os::unix::process::ExitStatusExt;
+      let mut held = children.lock().unwrap_or_else(PoisonError::into_inner);
+      let Some(child) = held.get_mut(&pid) else {
+          return Some(Ended::Code(-1));
+      };
+      let ended = match child.try_wait() {
+          Ok(None) => return None,
+          Ok(Some(status)) => match status.signal() {
+              Some(number) => Ended::Signal(number),
+              None => Ended::Code(status.code().unwrap_or(-1)),
+          },
+          Err(_) => Ended::Code(-1),
+      };
+      held.remove(&pid);
+      Some(ended)
+  }
+
+  /// The signal to the child's whole process group, while it is ours and not reaped
+  /// (so its pid cannot have been reused).
+  fn signalled(children: &Mutex<HashMap<u32, Child>>, pid: u32, number: i32) {
+      let held = children.lock().unwrap_or_else(PoisonError::into_inner);
+      if let (true, Ok(group)) = (held.contains_key(&pid), i32::try_from(pid)) {
+          // SAFETY: kill(2) takes two integers; the group is our child's, not yet reaped.
+          unsafe { libc::kill(-group, number) };
+      }
+  }
+"""
+
+@cfg test
+scratch : &str -> std::path::PathBuf
+scratch tag =
+  dir = (std::env::temp_dir ()).join (format! \-> "vrun-host-{tag}-{std::process::id ()}")
+  (std::fs::remove_dir_all (&dir)).ok ()
+  (std::fs::create_dir_all (&dir)).expect "a scratch directory"
+  dir
+
+-- A stand-in for vctx: a script that prints `said` and exits `code`.
+@cfg test
+fake_vctx : &std::path::Path -> &str -> i32 -> String
+fake_vctx dir said code =
+  path = dir.join "vctx"
+  body = format! \-> "#!/bin/sh\ncat > /dev/null\nprintf '%s' '{said}'\nexit {code}\n"
+  (std::fs::write (&path) body).expect "written"
+  (std::fs::set_permissions (&path) (std::os::unix::fs::PermissionsExt::from_mode 0o755)).expect "executable"
+  path.to_string_lossy ().into_owned ()
+
+@cfg test
+judged : &str -> &str -> Judged
+judged program command =
+  g = LiveGuard {
+    program = program.to_string (),
+  }
+  | ((g.judge (command.to_string ()) (.to_string "/")).block_on ()) is id_effect::Exit::Success j = j
+  | _                                                                                          = panic! \-> "judged"
+
+test "the live guard: silence allows, a denial refuses, a missing or failing vctx refuses"
+  dir = scratch "guard"
+  assert_eq! \-> judged (&fake_vctx (&dir) "" 0) "git status" \-> Judged::Allowed (.to_string "git status")
+  deny = "{{\"hookSpecificOutput\":{{\"permissionDecision\":\"deny\",\"permissionDecisionReason\":\"no\"}}}}"
+  assert_eq! \-> judged (&fake_vctx (&dir) deny 0) "x" \-> Judged::Refused (.to_string "no")
+  assert! \-> matches!(judged(&fake_vctx(&dir, "", 2), "x"), Judged::Refused(_))
+  missing = (dir.join "nothing-here").to_string_lossy ().into_owned ()
+  assert! \-> matches!(judged(&missing, "x"), Judged::Refused(ref w) if w.contains("did not start"))
+  (std::fs::remove_dir_all (&dir)).ok ()
+
+@cfg test
+done_with : given <A: Send + 'static> Effect A Never -> A
+done_with eff =
+  | eff.block_on () is id_effect::Exit::Success a = a
+  | _                                            = panic! \-> "the effect did not succeed"
+
+@cfg test
+launch_of : &str -> &str -> &str -> Launch
+launch_of cwd tag command = Launch {
+  argv = ((["bash", "-c", command].iter ()).map (\s -> s.to_string ())).collect (),
+  cwd = cwd.to_string (),
+  tag = tag.to_string (),
+}
+
+-- Poll until the process ended, for at most ten seconds.
+@cfg test
+ended_of : &LiveProcs -> u32 -> Ended
+ended_of procs pid =
+  mut seen  = done_with (procs.poll pid)
+  mut tries = 0
+  loop
+    | seen.is_some () || tries > 1000 =
+      break
+    std::thread::sleep (Duration::from_millis 10)
+    seen := done_with (procs.poll pid)
+    tries += 1
+  seen.expect "ended"
+
+test "live processes: output in the raw file, the exit code, a signal to the group"
+  dir   = scratch "procs"
+  state = dir.to_string_lossy ().into_owned ()
+  procs = LiveProcs {
+    children = Arc::new (Mutex::new (HashMap::new ())),
+    dir = Some (dir.join "raw"),
+  }
+  s = (done_with (procs.spawn (launch_of (&state) "a" "pwd; echo err >&2; exit 3"))).expect "spawned"
+  assert_eq! \-> ended_of (&procs) s.pid \-> Ended::Code 3
+  assert_eq! \-> done_with (procs.poll s.pid) \-> Some (Ended::Code (-1))
+  text = done_with (procs.read (s.log.clone ()))
+  want = format! \-> "{state}\nerr\n"
+  assert_eq! \-> text \-> want
+  done_with (procs.forget (s.log.clone ()))
+  assert! \-> !((std::path::Path::new (&s.log)).exists ())
+  k = (done_with (procs.spawn (launch_of (&state) "b" "sleep 30 & wait"))).expect "spawned"
+  done_with (procs.signal k.pid libc::SIGTERM)
+  assert_eq! \-> ended_of (&procs) k.pid \-> Ended::Signal libc::SIGTERM
+  done_with (procs.signal k.pid libc::SIGTERM)
+  empty = Launch {
+    argv = Vec::new (),
+    cwd = state.clone (),
+    tag = .to_string "c",
+  }
+  assert! \-> (done_with (procs.spawn empty)).is_err ()
+  bad = Launch {
+    argv = [.to_string "/nothing/here"].to_vec (),
+    cwd = state.clone (),
+    tag = .to_string "e",
+  }
+  assert! \-> (done_with (procs.spawn bad)).is_err ()
+  nowhere = LiveProcs {
+    children = Arc::new (Mutex::new (HashMap::new ())),
+    dir = None,
+  }
+  assert! \-> (done_with (nowhere.spawn (launch_of (&state) "f" "true"))).is_err ()
+  (std::fs::remove_dir_all (&dir)).ok ()
+
+test "the live clock moves, and the live ports are put together"
+  clock = LiveClock {
+    origin = Instant::now (),
+  }
+  assert! \-> done_with (clock.now ()) < 60000
+  _ports = live_ports "vctx"

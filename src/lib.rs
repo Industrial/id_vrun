@@ -7,6 +7,8 @@
 //! - `src/hook.vlt`: Claude Code's PreToolUse hook (pure).
 //! - `src/spill.vlt`: the raw output's private file and its retention.
 //! - `src/live.vlt`: pipes, signals, the child, and the event loop.
+//! - `src/ports.vlt`, `src/jobs.vlt`, `src/serve.vlt`, `src/host.vlt`: `vrun mcp`: its capabilities,
+//!   its decisions (pure), its tools over the capabilities, and the live capabilities.
 //! - `src/app.vlt`: the command line.
 //!
 //! `build.rs` compiles them into `OUT_DIR`, and these `include!`s are the only Rust in the library.
@@ -35,4 +37,6 @@ macro_rules! voltaic {
     )*};
 }
 
-voltaic!(noise, engine, command, hook, spill, live, app);
+voltaic!(
+    noise, engine, command, hook, spill, live, ports, jobs, serve, host, app
+);

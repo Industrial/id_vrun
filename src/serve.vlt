@@ -1,0 +1,644 @@
+-- `vrun mcp`: the MCP server's tools over the capabilities in ports.vlt.
+--
+--   run     judge the command (the vctx credential guard), start it in its own
+--           memory-capped scope, wait for it (or not: background), and answer
+--           its output through the filter the hook would pick
+--   jobs    the background jobs
+--   wait    wait for a job, up to a timeout
+--   output  what a job printed, so far or in the end
+--   kill    stop a job: SIGTERM to its process group, SIGKILL after a grace
+--
+-- Every decision is in jobs.vlt; this file only puts effects in order. Waiting
+-- is a `Schedule` over one look at the job, each look pausing on the Clock.
+
+import std::sync::{Arc, Mutex, MutexGuard, PoisonError}
+
+import serde_json::{Map, Value}
+
+import id_effect::{Effect, Never, Schedule, Stream, succeed}
+
+import crate::jobs::{Answer, Ask, GRACE, Job, Jobs, MAX_TIMEOUT, DEFAULT_TIMEOUT, asked, ended_at, err_answer, failed, found, kind_for, listing, numbered, ok_answer, pause, report, reported, running, running_line, scoped, so_far, stopped_for, tail_of}
+import crate::ports::{Ended, Judged, Launch, Ports, Spawned}
+
+-- What one server holds: the capabilities, its working directory, its jobs.
+@derive Clone
+pub data Server
+  pub ports Ports
+  pub cwd   String
+  pub jobs  (Arc (Mutex Jobs))
+
+pub server_of : Ports -> String -> Server
+server_of ports cwd = Server {
+  ports,
+  cwd,
+  jobs = Arc::new (Mutex::new (Jobs::default ())),
+}
+
+lock : &Server -> MutexGuard '_ Jobs
+lock srv = srv.jobs.lock ().unwrap_or_else PoisonError::into_inner
+
+job_in : &Server -> u32 -> Option Job
+job_in srv id = found (&(lock srv)) id
+
+-- Judge the command, then start it: the job's number, or why not.
+begin : Server -> Ask -> Effect (Result u32 Answer) Never
+begin srv ask =
+  guard = Arc::clone (&srv.ports.guard)
+  (guard.judge (ask.command.clone ()) (ask.cwd.clone ())).flat_map (move \j -> launched srv ask j)
+
+launched : Server -> Ask -> Judged -> Effect (Result u32 Answer) Never
+launched srv ask judged =
+  | judged is Judged::Refused why     = succeed (Err (err_answer "refused: {why}"))
+  | judged is Judged::Allowed command =
+    id     = numbered (&mut (lock (&srv)))
+    launch = Launch {
+      argv = scoped (&ask.memory) (&command),
+      cwd = ask.cwd.clone (),
+      tag = "{id}",
+    }
+    procs = Arc::clone (&srv.ports.procs)
+    clock = Arc::clone (&srv.ports.clock)
+    (procs.spawn launch).flat_map (move \s -> (clock.now ()).map (move \t -> enrolled srv ask.background command id s t))
+
+enrolled : Server -> bool -> String -> u32 -> Result Spawned String -> u64 -> Result u32 Answer
+enrolled srv background command id spawned now =
+  | spawned is Err why = Err (err_answer "vrun: the command did not start: {why}")
+  | spawned is Ok s    =
+    kind = kind_for (&command)
+    (lock (&srv)).all.push (Job {
+      id,
+      command,
+      kind,
+      pid = s.pid,
+      log = s.log,
+      start = now,
+      background,
+      ended = None,
+      took = 0,
+      why = String::new (),
+      shown = None,
+    })
+    Ok id
+
+-- Look at job `id` until it ends or the clock reaches `deadline`.
+wait_for : Server -> u32 -> u64 -> Effect () Never
+wait_for srv id deadline =
+  looks = Effect::repeat (move \-> looked (srv.clone ()) id deadline) ((Schedule::forever ()).while_input (\more -> *more))
+  looks.map (\_ -> ())
+
+-- One look: true to look again.
+looked : Server -> u32 -> u64 -> Effect bool Never
+looked srv id deadline =
+  Some job = job_in (&srv) id else return succeed false
+  | job.ended.is_some () = succeed false
+  | _                    =
+    procs = Arc::clone (&srv.ports.procs)
+    clock = Arc::clone (&srv.ports.clock)
+    (clock.now ()).flat_map (move \now -> (procs.poll job.pid).flat_map (move \seen -> after srv job now deadline seen))
+
+after : Server -> Job -> u64 -> u64 -> Option Ended -> Effect bool Never
+after srv job now deadline seen =
+  | seen is Some how  =
+    ended_at (&mut (lock (&srv))) job.id how now
+    succeed false
+  | now >= deadline   = succeed false
+  | _                 = (srv.ports.clock.sleep (pause (now.saturating_sub job.start))).map (\_ -> true)
+
+-- An ended job's report, made once from its raw file; the file goes when
+-- the report does not name it.
+concluded : Server -> u32 -> Effect Answer Never
+concluded srv id =
+  Some job = job_in (&srv) id else return succeed (unknown id)
+  | job.shown.clone () is Some text = succeed (Answer {
+    text = text.clone (),
+    error = failed (&job),
+  })
+  | _                      =
+    procs = Arc::clone (&srv.ports.procs)
+    (procs.read (job.log.clone ())).flat_map (move \text -> written srv job text)
+
+written : Server -> Job -> String -> Effect Answer Never
+written srv job text =
+  (answer, keep) = report (&job) (&text)
+  reported (&mut (lock (&srv))) job.id (answer.text.clone ())
+  | keep = succeed answer
+  | _    = (srv.ports.procs.forget (job.log.clone ())).map (move \_ -> answer)
+
+-- The report if the job ended, else the line that says it runs.
+answered : Server -> u32 -> Effect Answer Never
+answered srv id =
+  Some job = job_in (&srv) id else return succeed (unknown id)
+  | job.ended.is_some () = concluded srv id
+  | _                    = (srv.ports.clock.now ()).map (move \now -> ok_answer (running_line (&job) now))
+
+unknown : u32 -> Answer
+unknown id = err_answer "no job {id}"
+
+-- Stop a job for `why`: SIGTERM to its process group, then SIGKILL if it is
+-- still there after the grace; then its report.
+stop : Server -> u32 -> String -> Effect Answer Never
+stop srv id why =
+  Some job = job_in (&srv) id else return succeed (unknown id)
+  | job.ended.is_some () = concluded srv id
+  | _                    =
+    stopped_for (&mut (lock (&srv))) id why
+    later = srv.clone ()
+    (signalled srv job.pid libc::SIGTERM).flat_map (move \now -> (wait_for (later.clone ()) id (now + GRACE)).flat_map (move \_ -> forced later id))
+
+forced : Server -> u32 -> Effect Answer Never
+forced srv id =
+  Some job = job_in (&srv) id else return succeed (unknown id)
+  | job.ended.is_some () = concluded srv id
+  | _                    =
+    later = srv.clone ()
+    (signalled srv job.pid libc::SIGKILL).flat_map (move \now -> (wait_for (later.clone ()) id (now + GRACE)).flat_map (move \_ -> answered later id))
+
+-- Send the signal; the time it was sent.
+signalled : Server -> u32 -> i32 -> Effect u64 Never
+signalled srv pid number =
+  clock = Arc::clone (&srv.ports.clock)
+  (srv.ports.procs.signal pid number).flat_map (move \_ -> clock.now ())
+
+-- Every job still running gets SIGTERM: the server is going away, and what an
+-- agent started does not outlive it.
+pub stop_all : Server -> Effect () Never
+stop_all srv =
+  pids  = ((running (&(lock (&srv)))).iter ().map (\j -> j.pid)).collect () : Vec u32
+  procs = Arc::clone (&srv.ports.procs)
+  (Stream::from_iterable pids).run_for_each (move \pid -> procs.signal pid libc::SIGTERM)
+
+id_arg : &Value -> Option u32
+id_arg args = ((args.get "id").and_then (\v -> v.as_u64 ())).and_then (\n -> (u32::try_from n).ok ())
+
+secs_arg : &Value -> u64
+secs_arg args = (((args.get "timeout_s").and_then (\v -> v.as_u64 ())).unwrap_or DEFAULT_TIMEOUT).clamp 1 MAX_TIMEOUT
+
+run_tool : Server -> Value -> Effect Answer Never
+run_tool srv args =
+  parsed = asked (&args) (&srv.cwd)
+  | parsed is Err why = succeed (err_answer why)
+  | parsed is Ok ask  =
+    background = ask.background
+    timeout    = ask.timeout
+    later      = srv.clone ()
+    (begin srv ask).flat_map (move \r -> started later background timeout r)
+
+started : Server -> bool -> u64 -> Result u32 Answer -> Effect Answer Never
+started srv background timeout r =
+  | r is Err a = succeed a
+  | r is Ok id =
+    Some job = job_in (&srv) id else return succeed (unknown id)
+    | background = succeed (ok_answer "job {id} started; raw {job.log}")
+    | _          =
+      later = srv.clone ()
+      (wait_for srv id (job.start + timeout)).flat_map (move \_ -> finished later id timeout)
+
+finished : Server -> u32 -> u64 -> Effect Answer Never
+finished srv id timeout =
+  | (job_in (&srv) id).is_some_and (\j -> j.ended.is_some ()) = concluded srv id
+  | _                                                         = stop srv id "timed out after {timeout / 1000}s"
+
+wait_tool : Server -> Value -> Effect Answer Never
+wait_tool srv args =
+  Some id = id_arg (&args) else return succeed (err_answer (.to_string "wait needs an id"))
+  Some job = job_in (&srv) id else return succeed (unknown id)
+  secs = secs_arg (&args)
+  | job.ended.is_some () = concluded srv id
+  | _                    =
+    later = srv.clone ()
+    (srv.ports.clock.now ()).flat_map (move \now -> (wait_for (later.clone ()) id (now + secs * 1000)).flat_map (move \_ -> answered later id))
+
+output_tool : Server -> Value -> Effect Answer Never
+output_tool srv args =
+  Some id = id_arg (&args) else return succeed (err_answer (.to_string "output needs an id"))
+  Some job = job_in (&srv) id else return succeed (unknown id)
+  tail = ((args.get "tail").and_then (\v -> v.as_u64 ())).and_then (\n -> (usize::try_from n).ok ())
+  | job.ended.is_some () = (concluded srv id).map (move \a -> tailed a tail)
+  | _                    =
+    clock = Arc::clone (&srv.ports.clock)
+    (srv.ports.procs.read (job.log.clone ())).flat_map (move \text -> (clock.now ()).map (move \now -> ok_answer (so_far (&job) (&text) tail now)))
+
+tailed : Answer -> Option usize -> Answer
+tailed a tail =
+  | tail is Some n = Answer {
+    text = tail_of (&a.text) n,
+    error = a.error,
+  }
+  | _              = a
+
+kill_tool : Server -> Value -> Effect Answer Never
+kill_tool srv args =
+  Some id = id_arg (&args) else return succeed (err_answer (.to_string "kill needs an id"))
+  stop srv id (.to_string "killed")
+
+jobs_tool : Server -> Effect Answer Never
+jobs_tool srv =
+  later = srv.clone ()
+  (srv.ports.clock.now ()).map (move \now -> ok_answer (listing (&(lock (&later))) now))
+
+-- One tool call.
+pub call : Server -> String -> Value -> Effect Answer Never
+call srv name args =
+  | name == "run"    = run_tool srv args
+  | name == "jobs"   = jobs_tool srv
+  | name == "wait"   = wait_tool srv args
+  | name == "output" = output_tool srv args
+  | name == "kill"   = kill_tool srv args
+  | _                = succeed (err_answer "no tool named {name}")
+
+-- The MCP wire, as in vctx: JSON-RPC 2.0 over stdio, one message per line.
+
+pub const PROTOCOL : &str = "2025-06-18"
+
+pub const MAX_MESSAGE_BYTES : usize = 4194304
+
+pub const INSTRUCTIONS : &str = "vrun runs shell commands (bash -c) for an agent. `run` answers the output with the noise left out (progress, passes, repeats; every error, warning and summary kept), and the raw output's path whenever something was left out. A command that exits 0 gets no status line; any other gets `exit N` and its duration. Every command is first judged by the vctx credential guard (a refusal is final), then runs in its own systemd scope capped at memory_max (default 8G, no swap), so it cannot take the host down. background: true returns a job number at once; `wait`, `output`, `kill` and `jobs` handle it. Do not pipe into tail, head or grep to trim output: vrun already does, and the raw file has the rest."
+
+pair : &str -> Value -> (String, Value)
+pair k v = (k.to_string (), v)
+
+object_of : Vec (String, Value) -> Value
+object_of pairs = Value::Object ((pairs.into_iter ()).collect () : Map String Value)
+
+reply : Value -> Value -> String
+reply id result = (object_of ([pair "jsonrpc" (Value::from "2.0"), pair "id" id, pair "result" result].to_vec ())).to_string ()
+
+failure : Value -> i64 -> String -> String
+failure id code message =
+  err = object_of ([pair "code" (Value::from code), pair "message" (Value::from message)].to_vec ())
+  (object_of ([pair "jsonrpc" (Value::from "2.0"), pair "id" id, pair "error" err].to_vec ())).to_string ()
+
+initialized : &Value -> Value
+initialized params =
+  version = (((params.get "protocolVersion").and_then (\v -> v.as_str ())).unwrap_or PROTOCOL).to_string ()
+  info    = object_of ([pair "name" (Value::from "vrun"), pair "version" (Value::from (env! \-> "CARGO_PKG_VERSION"))].to_vec ())
+  tools   = object_of ([pair "listChanged" (Value::Bool false)].to_vec ())
+  caps    = object_of ([pair "tools" tools].to_vec ())
+  object_of ([pair "protocolVersion" (Value::from version), pair "capabilities" caps, pair "serverInfo" info, pair "instructions" (Value::from INSTRUCTIONS)].to_vec ())
+
+prop : &str -> &str -> &str -> (String, Value)
+prop name kind text = pair name (object_of ([pair "type" (Value::from kind), pair "description" (Value::from text)].to_vec ()))
+
+tool_def : &str -> &str -> Vec (String, Value) -> Vec (&str) -> bool -> Value
+tool_def name text props required read_only =
+  schema      = object_of ([pair "type" (Value::from "object"), pair "properties" (object_of props), pair "required" (Value::Array ((required.iter ().map (\r -> Value::from (*r))).collect ())), pair "additionalProperties" (Value::Bool false)].to_vec ())
+  annotations = object_of ([pair "readOnlyHint" (Value::Bool read_only), pair "destructiveHint" (Value::Bool (!read_only)), pair "openWorldHint" (Value::Bool (!read_only))].to_vec ())
+  object_of ([pair "name" (Value::from name), pair "description" (Value::from text), pair "inputSchema" schema, pair "annotations" annotations].to_vec ())
+
+pub definitions : Vec Value
+definitions =
+  id = prop "id" "integer" "the job number run gave"
+  [
+    tool_def "run" "Run a shell command (bash -c) and answer its output, folded: progress and passes left out and counted, errors, warnings and summaries kept, output over 16 KB cut to head, key lines and tail. The raw output's path is named whenever anything was left out. A status line (exit N, duration) only when the command did not exit 0. Judged by the vctx credential guard first; runs in a systemd scope capped at memory_max with no swap." ([prop "command" "string" "the shell command", prop "cwd" "string" "the directory to run in (default: the server's; relative paths are below it)", prop "timeout_s" "integer" "kill it after this many seconds (default 120, at most 600; not for background)", prop "background" "boolean" "start it and answer a job number at once (default false)", prop "memory_max" "string" "the scope's MemoryMax, like 512M, 8G or 50% (default 8G)"].to_vec ()) (["command"].to_vec ()) false,
+    tool_def "jobs" "The background jobs: number, state (running, exit N, signal N), seconds, command." (Vec::new ()) (Vec::new ()) true,
+    tool_def "wait" "Wait for a job to end, up to timeout_s, then answer its report (as run does), or that it still runs." ([id.clone (), prop "timeout_s" "integer" "the longest wait in seconds (default 120, at most 600)"].to_vec ()) (["id"].to_vec ()) true,
+    tool_def "output" "What a job printed: so far (folded, or the last `tail` lines) while it runs, its report once it ended." ([id.clone (), prop "tail" "integer" "only the last this many lines"].to_vec ()) (["id"].to_vec ()) true,
+    tool_def "kill" "Stop a job: SIGTERM to its process group, SIGKILL two seconds later; then its report." ([id].to_vec ()) (["id"].to_vec ()) false,
+  ].to_vec ()
+
+content : Answer -> Value
+content a =
+  text = object_of ([pair "type" (Value::from "text"), pair "text" (Value::from a.text)].to_vec ())
+  object_of ([pair "content" (Value::Array ([text].to_vec ())), pair "isError" (Value::Bool a.error)].to_vec ())
+
+-- An incoming line: nothing to say, an answer ready now, or a tool call.
+@derive Debug Clone PartialEq
+pub data Incoming
+  = Quiet
+  | Said String
+  | Call Value String Value
+
+pub incoming : &str -> Incoming
+incoming line =
+  text = line.trim ()
+  | text.is_empty ()                = Incoming::Quiet
+  | text.len () > MAX_MESSAGE_BYTES = Incoming::Said (failure Value::Null (-32600) (.to_string "message too large"))
+  | _                               =
+    parsed = serde_json::from_str text : Result Value serde_json::Error
+    | parsed is Err e  = Incoming::Said (failure Value::Null (-32700) "parse error: {e}")
+    | parsed is Ok msg =
+      method = (((msg.get "method").and_then (\m -> m.as_str ())).unwrap_or "").to_string ()
+      null   = Value::Null
+      params = (msg.get "params").unwrap_or (&null)
+      | msg.get "id" is None    = Incoming::Quiet
+      | msg.get "id" is Some id = answer_to (id.clone ()) (&method) params
+
+answer_to : Value -> &str -> &Value -> Incoming
+answer_to id method params =
+  name  = (params.get "name").and_then (\v -> v.as_str ())
+  empty = Value::Object (Map::new ())
+  args  = ((params.get "arguments").unwrap_or (&empty)).clone ()
+  | method.is_empty ()     = Incoming::Quiet
+  | method == "initialize" = Incoming::Said (reply id (initialized params))
+  | method == "ping"       = Incoming::Said (reply id (Value::Object (Map::new ())))
+  | method == "tools/list" = Incoming::Said (reply id (object_of ([pair "tools" (Value::Array (definitions ()))].to_vec ())))
+  | method == "tools/call" =
+    | name is Some n = Incoming::Call id (n.to_string ()) args
+    | _              = Incoming::Said (failure id (-32602) (.to_string "tools/call needs a name"))
+  | _                      = Incoming::Said (failure id (-32601) "method not found: {method}")
+
+-- The line to send back for a tool call.
+pub answering : Server -> Value -> String -> Value -> Effect String Never
+answering srv id name args = (call srv name args).map (move \a -> reply id (content a))
+
+-- In-memory capabilities: a guard with fixed answers, processes that are a
+-- script of (output, exit, milliseconds) per command, and a clock that moves
+-- only when slept on.
+
+@cfg test
+import std::collections::HashMap
+
+@cfg test
+import std::sync::atomic::{AtomicU64, Ordering}
+
+@cfg test
+import id_effect::{Exit, run_test, sync}
+
+@cfg test
+import crate::ports::{Clock, Guard, Procs}
+
+@cfg test
+data FakeGuard = FakeGuard
+
+@cfg test
+instance Guard FakeGuard
+  judge : &Self -> String -> String -> Effect Judged Never
+  judge it command _cwd =
+    | command.contains "FORBIDDEN" = succeed (Judged::Refused (.to_string "a credential location"))
+    | command.starts_with "cat "   = succeed (Judged::Allowed (command.replacen "cat " "vctx read " 1))
+    | _                            = succeed (Judged::Allowed command)
+
+@cfg test
+data FakeClock
+  ms (Arc AtomicU64)
+
+@cfg test
+instance Clock FakeClock
+  now : &Self -> Effect u64 Never
+  now it =
+    ms = Arc::clone (&it.ms)
+    sync (move \-> ms.load Ordering::SeqCst)
+  sleep : &Self -> u64 -> Effect () Never
+  sleep it pause =
+    ms = Arc::clone (&it.ms)
+    sync (move \-> advance (&ms) pause)
+
+@cfg test
+advance : &AtomicU64 -> u64 -> ()
+advance ms by =
+  ms.fetch_add by Ordering::SeqCst
+  ()
+
+-- A scripted command: what it prints, how it exits, how long it takes, and
+-- whether it ignores SIGTERM.
+@derive Clone
+@cfg test
+data Script
+  output   String
+  exit     i32
+  takes    u64
+  stubborn bool
+
+@cfg test
+data Proc
+  script  Script
+  started u64
+  killed  (Option i32)
+  launch  Launch
+
+@cfg test
+data FakeProcs
+  scripts  (HashMap String Script)
+  procs    (Arc (Mutex (HashMap u32 Proc)))
+  signals  (Arc (Mutex (Vec (u32, i32))))
+  forgot   (Arc (Mutex (Vec String)))
+  ms       (Arc AtomicU64)
+
+@cfg test
+instance Procs FakeProcs
+  spawn : &Self -> Launch -> Effect (Result Spawned String) Never
+  spawn it launch =
+    command = (launch.argv.last ()).cloned ().unwrap_or_default ()
+    | command == "nope" = succeed (Err (.to_string "no such program"))
+    | _                 =
+      script = (it.scripts.get (&command)).cloned ().unwrap_or (Script {
+        output = String::new (),
+        exit = 0,
+        takes = 0,
+        stubborn = false,
+      })
+      mut held = it.procs.lock ().unwrap_or_else PoisonError::into_inner
+      pid      = 1000 + (held.len () as u32)
+      log      = "/raw/{launch.tag}.log"
+      held.insert pid (Proc {
+        script,
+        started = it.ms.load Ordering::SeqCst,
+        killed = None,
+        launch,
+      })
+      succeed (Ok (Spawned {
+        pid,
+        log,
+      }))
+  poll : &Self -> u32 -> Effect (Option Ended) Never
+  poll it pid =
+    held = it.procs.lock ().unwrap_or_else PoisonError::into_inner
+    now  = it.ms.load Ordering::SeqCst
+    | held.get (&pid) is Some p =
+      | p.killed is Some n                       = succeed (Some (Ended::Signal n))
+      | now >= p.started + p.script.takes        = succeed (Some (Ended::Code p.script.exit))
+      | _                                        = succeed None
+    | _                          = succeed (Some (Ended::Code (-1)))
+  signal : &Self -> u32 -> i32 -> Effect () Never
+  signal it pid number =
+    (it.signals.lock ().unwrap_or_else PoisonError::into_inner).push ((pid, number))
+    mut held = it.procs.lock ().unwrap_or_else PoisonError::into_inner
+    | held.get_mut (&pid) is Some p =
+      | number == libc::SIGKILL || !p.script.stubborn = p.killed := Some number
+    succeed (())
+  read : &Self -> String -> Effect String Never
+  read it log =
+    held = it.procs.lock ().unwrap_or_else PoisonError::into_inner
+    tag  = (log.trim_start_matches "/raw/").trim_end_matches ".log"
+    found = (held.values ()).find (\p -> p.launch.tag == tag)
+    succeed ((found.map (\p -> p.script.output.clone ())).unwrap_or_default ())
+  forget : &Self -> String -> Effect () Never
+  forget it log =
+    (it.forgot.lock ().unwrap_or_else PoisonError::into_inner).push log
+    succeed (())
+
+@cfg test
+data World
+  srv     Server
+  signals (Arc (Mutex (Vec (u32, i32))))
+  forgot  (Arc (Mutex (Vec String)))
+  procs   (Arc (Mutex (HashMap u32 Proc)))
+  ms      (Arc AtomicU64)
+
+@cfg test
+script : &str -> i32 -> u64 -> bool -> Script
+script output exit takes stubborn = Script {
+  output = output.to_string (),
+  exit,
+  takes,
+  stubborn,
+}
+
+@cfg test
+world : Vec (&str, Script) -> World
+world scripts =
+  ms      = Arc::new (AtomicU64::new 0)
+  procs   = Arc::new (Mutex::new (HashMap::new ()))
+  signals = Arc::new (Mutex::new (Vec::new ()))
+  forgot  = Arc::new (Mutex::new (Vec::new ()))
+  fake = FakeProcs {
+    scripts = (scripts.into_iter ().map (\cs -> (cs.0.to_string (), cs.1))).collect (),
+    procs = Arc::clone (&procs),
+    signals = Arc::clone (&signals),
+    forgot = Arc::clone (&forgot),
+    ms = Arc::clone (&ms),
+  }
+  ports = Ports {
+    guard = Arc::new FakeGuard,
+    procs = Arc::new fake,
+    clock = Arc::new (FakeClock {
+      ms = Arc::clone (&ms),
+    }),
+  }
+  World {
+    srv = server_of ports (.to_string "/srv/w"),
+    signals,
+    forgot,
+    procs,
+    ms,
+  }
+
+@cfg test
+ran : given <A: Send + 'static> Effect A Never -> A
+ran eff =
+  | run_test eff is Exit::Success a = a
+  | _                              = panic! \-> "the effect did not succeed"
+
+@cfg test
+tool : &World -> &str -> Value -> Answer
+tool w name args = ran (call (w.srv.clone ()) (name.to_string ()) args)
+
+@cfg test
+passes : String
+passes = ((0..40).map (\i -> "test t{i} ... ok\n")).collect ()
+
+test "run: a command that exits 0 answers its output alone, through its filter"
+  out = "running 40 tests\n{passes ()}\ntest result: ok. 40 passed; 0 failed\n"
+  w   = world ([("cargo test", script (&out) 0 1500 false)].to_vec ())
+  a   = tool (&w) "run" (serde_json::json!({"command": "cargo test", "cwd": "sub"}))
+  assert! \-> !a.error \-> "{a.text}"
+  assert_eq! \-> a.text \-> "running 40 tests\n\ntest result: ok. 40 passed; 0 failed\n[vrun] left out: 40 passes. Raw output (43 lines): /raw/1.log\n"
+  p = (((w.procs.lock ().unwrap_or_else PoisonError::into_inner).get (&1000)).map (\p -> (p.launch.argv.clone (), p.launch.cwd.clone ()))).expect "launched"
+  assert_eq! \-> p.0 \-> scoped "8G" "cargo test"
+  assert_eq! \-> p.1 \-> "/srv/w/sub"
+  assert! \-> (w.forgot.lock ().unwrap_or_else PoisonError::into_inner).is_empty ()
+
+test "run: nothing left out, nothing kept; a failure says how it ended"
+  w = world ([("git log", script "commit abc\n" 0 10 false), ("nix build", script "error: boom\n" 1 2500 false)].to_vec ())
+  a = tool (&w) "run" (serde_json::json!({"command": "git log"}))
+  assert_eq! \-> (a.text.as_str (), a.error) \-> ("commit abc\n", false)
+  assert_eq! \-> (w.forgot.lock ().unwrap_or_else PoisonError::into_inner).clone () \-> [.to_string "/raw/1.log"].to_vec ()
+  b = tool (&w) "run" (serde_json::json!({"command": "nix build"}))
+  assert_eq! \-> (b.text.as_str (), b.error) \-> ("exit 1 2s\nerror: boom\n", true)
+
+test "run: the guard refuses, or rewrites what runs"
+  w = world (Vec::new ())
+  a = tool (&w) "run" (serde_json::json!({"command": "cat FORBIDDEN"}))
+  assert_eq! \-> (a.text.as_str (), a.error) \-> ("refused: a credential location", true)
+  assert! \-> (w.procs.lock ().unwrap_or_else PoisonError::into_inner).is_empty ()
+  _b = tool (&w) "run" (serde_json::json!({"command": "cat a"}))
+  argv = ((((w.procs.lock ().unwrap_or_else PoisonError::into_inner).get (&1000)).map (\p -> p.launch.argv.clone ()))).expect "ran"
+  assert_eq! \-> argv.last ().cloned () \-> Some (.to_string "vctx read a")
+
+test "run: bad arguments, a command that does not start, an unknown tool"
+  w = world (Vec::new ())
+  assert! \-> (tool (&w) "run" (serde_json::json!({}))).error
+  n = tool (&w) "run" (serde_json::json!({"command": "nope"}))
+  assert! \-> n.error && n.text.contains "no such program" \-> "{n.text}"
+  assert! \-> (tool (&w) "frobnicate" (serde_json::json!({}))).error
+
+test "run: past its timeout a command is stopped, SIGKILL when SIGTERM is not enough"
+  w = world ([("sleep 9", script "zz\n" 0 1000000 false), ("trap '' TERM; sleep 9", script "" 0 1000000 true)].to_vec ())
+  a = tool (&w) "run" (serde_json::json!({"command": "sleep 9", "timeout_s": 3}))
+  assert! \-> a.error && a.text.starts_with "timed out after 3s; killed by signal 15" \-> "{a.text}"
+  b = tool (&w) "run" (serde_json::json!({"command": "trap '' TERM; sleep 9", "timeout_s": 1}))
+  assert! \-> b.text.starts_with "timed out after 1s; killed by signal 9" \-> "{b.text}"
+  sent = (w.signals.lock ().unwrap_or_else PoisonError::into_inner).clone ()
+  assert_eq! \-> sent \-> [(1000, 15), (1001, 15), (1001, 9)].to_vec ()
+
+test "background: a job number at once; jobs, output, wait, kill"
+  w = world ([("cargo build", script "a\nb\nc\n" 0 5000 false), ("sleep 99", script "" 0 10000000 false)].to_vec ())
+  a = tool (&w) "run" (serde_json::json!({"command": "cargo build", "background": true}))
+  assert_eq! \-> a.text \-> "job 1 started; raw /raw/1.log"
+  _b = tool (&w) "run" (serde_json::json!({"command": "sleep 99", "background": true}))
+  assert_eq! \-> (tool (&w) "jobs" (serde_json::json!({}))).text \-> "1 running 0s cargo build\n2 running 0s sleep 99\n"
+  o = tool (&w) "output" (serde_json::json!({"id": 1, "tail": 1}))
+  assert_eq! \-> o.text \-> "job 1 running 0s; raw /raw/1.log\nc\n"
+  f = tool (&w) "output" (serde_json::json!({"id": 1}))
+  assert_eq! \-> f.text \-> "job 1 running 0s; raw /raw/1.log\na\nb\nc\n"
+  short = tool (&w) "wait" (serde_json::json!({"id": 1, "timeout_s": 1}))
+  assert! \-> short.text.starts_with "job 1 running 1s" \-> "{short.text}"
+  done = tool (&w) "wait" (serde_json::json!({"id": 1}))
+  assert_eq! \-> (done.text.as_str (), done.error) \-> ("a\nb\nc\n", false)
+  again = tool (&w) "wait" (serde_json::json!({"id": 1}))
+  assert_eq! \-> again.text \-> "a\nb\nc\n"
+  last = tool (&w) "output" (serde_json::json!({"id": 1, "tail": 1}))
+  assert_eq! \-> last.text \-> "c\n"
+  k = tool (&w) "kill" (serde_json::json!({"id": 2}))
+  assert! \-> k.error && k.text.starts_with "killed; killed by signal 15" \-> "{k.text}"
+  assert! \-> (tool (&w) "jobs" (serde_json::json!({}))).text.contains "2 signal 15"
+  assert! \-> (tool (&w) "kill" (serde_json::json!({"id": 1}))).text == "a\nb\nc\n"
+
+test "job tools: a missing or unknown id"
+  w = world (Vec::new ())
+  mut it = ["wait", "output", "kill"].iter ()
+  loop
+    Some name = it.next () else break
+    assert! \-> (tool (&w) name (serde_json::json!({}))).text.ends_with "needs an id"
+    assert_eq! \-> (tool (&w) name (serde_json::json!({"id": 7}))).text \-> "no job 7"
+  assert_eq! \-> (tool (&w) "jobs" (serde_json::json!({}))).text \-> "no jobs\n"
+
+test "the server going away stops what still runs"
+  w = world ([("sleep 99", script "" 0 10000000 false)].to_vec ())
+  _a = tool (&w) "run" (serde_json::json!({"command": "sleep 99", "background": true}))
+  _b = tool (&w) "run" (serde_json::json!({"command": "true", "background": true}))
+  w.ms.fetch_add 10 Ordering::SeqCst
+  _c = tool (&w) "wait" (serde_json::json!({"id": 2}))
+  ran (stop_all (w.srv.clone ()))
+  assert_eq! \-> (w.signals.lock ().unwrap_or_else PoisonError::into_inner).clone () \-> [(1000, 15)].to_vec ()
+
+@cfg test
+said : Incoming -> Value
+said i =
+  | i is Incoming::Said s = (serde_json::from_str (&s)).expect "json"
+  | _                     = panic! \-> "no answer"
+
+test "the wire: initialize, ping, tools/list, a call, and bad input"
+  init = said (incoming "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{{\"protocolVersion\":\"2025-03-26\"}}}}")
+  assert_eq! \-> init["result"]["protocolVersion"] \-> "2025-03-26"
+  assert_eq! \-> init["result"]["serverInfo"]["name"] \-> "vrun"
+  pong = said (incoming "{{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}}")
+  assert! \-> pong["result"].is_object ()
+  list  = said (incoming "{{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/list\"}}")
+  names = ((((list["result"]["tools"].as_array ()).expect "tools").iter ()).map (\t -> t["name"].as_str ().unwrap_or "")).collect () : Vec (&str)
+  assert_eq! \-> names \-> ["run", "jobs", "wait", "output", "kill"].to_vec ()
+  assert_eq! \-> incoming "{{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}}" \-> Incoming::Quiet
+  assert_eq! \-> incoming "  " \-> Incoming::Quiet
+  assert_eq! \-> incoming "{{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{{}}}}" \-> Incoming::Quiet
+  assert_eq! \-> (said (incoming "{{nope"))["error"]["code"] \-> -32700
+  assert_eq! \-> (said (incoming "{{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"resources/list\"}}"))["error"]["code"] \-> -32601
+  assert_eq! \-> (said (incoming "{{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{{}}}}"))["error"]["code"] \-> -32602
+  big = "x".repeat (MAX_MESSAGE_BYTES + 1)
+  assert_eq! \-> (said (incoming (&"x{big}")))["error"]["code"] \-> -32600
+  c = incoming "{{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{{\"name\":\"jobs\"}}}}"
+  assert_eq! \-> c \-> Incoming::Call (Value::from 6) (.to_string "jobs") (Value::Object (Map::new ()))
+  w = world (Vec::new ())
+  line = ran (answering (w.srv.clone ()) (Value::from 6) (.to_string "jobs") (Value::Object (Map::new ())))
+  v    = (serde_json::from_str (&line)).expect "json" : Value
+  assert_eq! \-> v["result"]["content"][0]["text"] \-> "no jobs\n"
+  assert_eq! \-> v["result"]["isError"] \-> false
