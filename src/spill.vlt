@@ -47,7 +47,23 @@ create =
 
 -- A new file for this run in `dir`, made private first.
 pub create_in : &Path -> std::io::Result Spill
-create_in dir =
+create_in dir = create_as dir ""
+
+-- This user's state directory for raw files, if there is one.
+pub state_dir : Option PathBuf
+state_dir = directory (env_of "XDG_STATE_HOME") (env_of "HOME")
+
+-- A new file in `dir` for one of several commands this process runs (`vrun
+-- mcp`): the tag keeps two started in the same millisecond apart.
+pub create_tagged : &Path -> &str -> std::io::Result Spill
+create_tagged dir tag = create_as dir tag
+
+-- Another handle on the file, for a command to write its output into itself.
+pub handle : &Spill -> std::io::Result File
+handle s = s.file.try_clone ()
+
+create_as : &Path -> &str -> std::io::Result Spill
+create_as dir tag =
   mut builder = DirBuilder::new ()
   builder.recursive true
   builder.mode 0o700
@@ -55,7 +71,10 @@ create_in dir =
   (std::fs::set_permissions dir (Permissions::from_mode 0o700))?
   prune dir (SystemTime::now ())
   now  = ((SystemTime::now ()).duration_since UNIX_EPOCH).unwrap_or_default ()
-  path = dir.join (format! \-> "{now.as_millis ()}-{std::process::id ()}.log")
+  name =
+    | tag.is_empty () = format! \-> "{now.as_millis ()}-{std::process::id ()}.log"
+    | _               = format! \-> "{now.as_millis ()}-{std::process::id ()}-{tag}.log"
+  path = dir.join name
   mut options = OpenOptions::new ()
   options.write true
   options.create_new true
@@ -143,6 +162,11 @@ test "the file and its directory are private, hold the bytes, and can be discard
   assert_eq! \-> (std::fs::read_to_string (&s.path)).expect "text" \-> "raw \u{1b}[1m bytes\n"
   discard (&s)
   assert! \-> !(s.path.exists ())
+  t = (create_as (&dir) "7").expect "tagged"
+  assert! \-> (t.path.to_string_lossy ()).ends_with "-7.log"
+  mut h = (handle (&t)).expect "a second handle"
+  (h.write_all b"x").expect "written"
+  assert_eq! \-> (std::fs::read_to_string (&t.path)).expect "text" \-> "x"
   (std::fs::remove_dir_all (&dir)).ok ()
 
 test "a new run deletes the expired raw files, and only regular *.log files"
