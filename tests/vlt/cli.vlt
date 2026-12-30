@@ -297,11 +297,17 @@ stand_ins tag =
     (std::fs::set_permissions (&path) (std::os::unix::fs::PermissionsExt::from_mode 0o755)).expect "executable"
   dir
 
--- The answers of `vrun mcp` to `requests`, on a PATH of `path`.
+-- The answers of `vrun mcp` to `requests`, on a PATH of `path`, in bypassPermissions.
 mcp_answers : &str -> String -> &str -> Vec serde_json::Value
-mcp_answers tag path requests =
+mcp_answers tag path requests = mcp_answers_in tag path requests "bypassPermissions" "/nonexistent"
+
+-- The same in permission mode `mode`, the project's settings under `project`.
+mcp_answers_in : &str -> String -> &str -> &str -> &str -> Vec serde_json::Value
+mcp_answers_in tag path requests mode project =
   mut c = command tag VRUN
   c.env "PATH" path
+  c.env "VRUN_PERMISSION_MODE" mode
+  c.env "CLAUDE_PROJECT_DIR" project
   c.arg "mcp"
   c.stdin (Stdio::piped ())
   c.stdout (Stdio::piped ())
@@ -345,3 +351,26 @@ test "vrun mcp without vctx refuses everything"
   assert_eq! \-> answers[0]["result"]["isError"] \-> true
   assert! \-> (text_of (&answers) 1).contains "fail closed" \-> "{text_of (&answers) 1}"
   gone "novctx"
+
+test "vrun mcp: the project's Bash permission rules deny, ask, and decide by the mode"
+  bin      = stand_ins "perms"
+  project  = (std::env::temp_dir ()).join (format! \-> "vrun-cli-project-{std::process::id ()}")
+  (std::fs::create_dir_all (project.join ".claude")).expect "a project"
+  (std::fs::write (project.join ".claude/settings.json") "{{\"permissions\":{{\"allow\":[\"Bash(echo *)\"],\"ask\":[\"Bash(rm *)\"],\"deny\":[\"Bash(git push *)\"]}}}}").expect "written"
+  vrun_dir = ((std::path::Path::new VRUN).parent ()).expect "a directory"
+  rest     = (std::env::var "PATH").unwrap_or_default ()
+  path     = format! \-> "{bin.display ()}:{vrun_dir.display ()}:{rest}"
+  requests = [call_line 1 "{{\"command\":\"cd x && git push -f\"}}", call_line 2 "{{\"command\":\"rm -rf y\"}}", call_line 3 "{{\"command\":\"echo hi\"}}", call_line 4 "{{\"command\":\"make\"}}"].concat ()
+  dir      = project.to_string_lossy ().into_owned ()
+  manual   = mcp_answers_in "perms" (path.clone ()) (&requests) "default" (&dir)
+  assert! \-> (text_of (&manual) 1).starts_with "refused: denied by Bash(git push *)" \-> "{text_of (&manual) 1}"
+  assert! \-> (text_of (&manual) 2).contains "needs the user's approval" \-> "{text_of (&manual) 2}"
+  assert_eq! \-> text_of (&manual) 3 \-> "hi\n"
+  assert! \-> (text_of (&manual) 4).contains "no allow rule matches it; mode default" \-> "{text_of (&manual) 4}"
+  bypass = mcp_answers_in "perms" path (&requests) "bypassPermissions" (&dir)
+  assert! \-> (text_of (&bypass) 1).starts_with "refused: denied by" \-> "{text_of (&bypass) 1}"
+  assert! \-> (text_of (&bypass) 2).contains "needs the user's approval" \-> "{text_of (&bypass) 2}"
+  assert! \-> !((text_of (&bypass) 4).contains "refused") \-> "{text_of (&bypass) 4}"
+  (std::fs::remove_dir_all (&bin)).ok ()
+  (std::fs::remove_dir_all (&project)).ok ()
+  gone "perms"

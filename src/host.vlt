@@ -11,17 +11,18 @@
 -- whole, one line each, in the order they are ready.
 
 import std::collections::HashMap
-import std::io::{BufRead, Write}
+import std::io::{BufRead, Read, Write}
 import std::process::{Child, ExitCode, Stdio}
 import std::sync::{Arc, Mutex, PoisonError}
 import std::time::{Duration, Instant}
 
 import id_effect::{Effect, FiberHandle, Never, Runtime, Schedule, Stream, sync}
 
-import crate::jobs::{payload_of, verdict_of}
-import crate::ports::{Clock, Ended, Guard, Judged, Launch, Ports, Procs, Spawned}
-import crate::serve::{Incoming, Server, answering, incoming, server_of, stop_all}
-import crate::spill::{create_tagged, handle, state_dir}
+import crate::jobs::{cgroup_memory, payload_of, unscoped, verdict_of}
+import crate::perms::{Mode, Policy, argv_mode, mode_named, policy_of, settings_paths}
+import crate::ports::{Clock, Ended, Guard, Judged, Launch, Ports, Procs, Rules, Spawned}
+import crate::serve::{Incoming, Server, answering, incoming, patrol, server_of, stop_all, unread}
+import crate::spill::{FILE_BYTES, create_tagged, handle, state_dir}
 
 -- The guard: the vctx program, found on PATH unless named.
 pub data LiveGuard
@@ -33,29 +34,57 @@ instance Guard LiveGuard
     program = it.program.clone ()
     sync (move \-> guarded (&program) (&command) (&cwd))
 
--- The processes this server started and has not seen end.
+-- The processes this server started and has not seen end; the cage, when the
+-- server has one, and the cgroup of each job in it.
 pub data LiveProcs
   pub children (Arc (Mutex (HashMap u32 Child)))
   pub dir      (Option std::path::PathBuf)
+  pub cage     (Option Cage)
+  pub cells    (Arc (Mutex (HashMap u32 std::path::PathBuf)))
 
 instance Procs LiveProcs
   spawn : &Self -> Launch -> Effect (Result Spawned String) Never
   spawn it launch =
     children = Arc::clone (&it.children)
+    cells    = Arc::clone (&it.cells)
+    cage     = it.cage.clone ()
     dir      = it.dir.clone ()
-    sync (move \-> spawned (&children) (dir.as_deref ()) (&launch))
+    sync (move \-> spawned (&children) (&cells) (cage.as_ref ()) (dir.as_deref ()) (&launch))
   poll : &Self -> u32 -> Effect (Option Ended) Never
   poll it pid =
     children = Arc::clone (&it.children)
-    sync (move \-> polled (&children) pid)
+    cells    = Arc::clone (&it.cells)
+    sync (move \-> polled (&children) (&cells) pid)
   signal : &Self -> u32 -> i32 -> Effect () Never
   signal it pid number =
     children = Arc::clone (&it.children)
     sync (move \-> signalled (&children) pid number)
   read : &Self -> String -> Effect String Never
-  read it log = sync (move \-> ((std::fs::read (&log)).map (\b -> (String::from_utf8_lossy (&b)).into_owned ())).unwrap_or_default ())
+  read it log = sync (move \-> head_of (&log) FILE_BYTES)
   forget : &Self -> String -> Effect () Never
   forget it log = sync (move \-> dropped (&log))
+  size : &Self -> String -> Effect u64 Never
+  size it log = sync (move \-> ((std::fs::metadata (&log)).map (\m -> m.len ())).unwrap_or 0)
+  trim : &Self -> String -> u64 -> Effect () Never
+  trim it log most = sync (move \-> trimmed (&log) most)
+
+-- The first `most` bytes of the file, so that a runaway file cannot take the
+-- server's memory.
+head_of : &str -> u64 -> String
+head_of log most =
+  mut bytes = Vec::new ()
+  | std::fs::File::open log is Ok f =
+    _read = (f.take most).read_to_end (&mut bytes)
+  (String::from_utf8_lossy (&bytes)).into_owned ()
+
+-- The file cut back to `most` bytes, if it is longer.
+trimmed : &str -> u64 -> ()
+trimmed log most =
+  opened = ((std::fs::OpenOptions::new ()).write true).open log
+  | opened is Ok f =
+    | (f.metadata ()).is_ok_and (\m -> m.len () > most) =
+      _cut = f.set_len most
+  ()
 
 dropped : &str -> ()
 dropped log =
@@ -73,18 +102,68 @@ instance Clock LiveClock
   sleep : &Self -> u64 -> Effect () Never
   sleep it pause = id_effect::sleep (Duration::from_millis pause)
 
--- The live capabilities, the guard being `program`.
-pub live_ports : &str -> Ports
-live_ports program = Ports {
+-- The rules: Claude Code's settings files for `project`, read on each load.
+pub data LiveRules
+  pub project String
+
+instance Rules LiveRules
+  load : &Self -> Effect Policy Never
+  load it =
+    project = it.project.clone ()
+    sync (move \-> live_policy (&project))
+
+-- The policy now: the settings files as Claude Code reads them; the mode from
+-- VRUN_PERMISSION_MODE, else from Claude Code's command line (CLAUDE_PID, else
+-- this process's parent), else from the settings.
+pub live_policy : &str -> Policy
+live_policy project =
+  home   = (std::env::var "HOME").unwrap_or_default ()
+  paths  = settings_paths ((std::env::var "CLAUDE_CONFIG_DIR").ok ()) (&home) project
+  files  = (paths.iter ().filter_map (\p -> read_settings p)).collect () : Vec (String, Result String String)
+  set    = ((std::env::var "VRUN_PERMISSION_MODE").ok ()).and_then (\m -> mode_named (&m))
+  forced = set.or_else (\-> started_in (claude_pid ()))
+  policy_of (&files) forced
+
+-- A settings file: its text, nothing when there is none, or why it could not be read.
+read_settings : &String -> Option (String, Result String String)
+read_settings path =
+  read = std::fs::read_to_string path
+  | read is Ok text = Some ((path.clone (), Ok text))
+  | read is Err e   =
+    | e.kind () == std::io::ErrorKind::NotFound = None
+    | _                                         = Some ((path.clone (), Err (e.to_string ())))
+
+claude_pid : u32
+claude_pid = (((std::env::var "CLAUDE_PID").ok ()).and_then (\p -> (p.trim ().parse ()).ok ())).unwrap_or (std::os::unix::process::parent_id ())
+
+-- The mode the process `pid` (Claude Code) was started in, from its command line.
+pub started_in : u32 -> Option Mode
+started_in pid =
+  bytes = ((std::fs::read (&"/proc/{pid}/cmdline")).ok ())?
+  argv_mode (&cmdline_words (&bytes))
+
+-- /proc/PID/cmdline: words ended by NUL.
+pub cmdline_words : &[u8] -> Vec String
+cmdline_words bytes = ((((bytes.split (\b -> *b == 0)).filter (\w -> !(w.is_empty ()))).map (\w -> (String::from_utf8_lossy w).into_owned ()))).collect ()
+
+-- The live capabilities, the guard being `program`, the rules those of
+-- `project`, jobs in `cage` when there is one.
+pub live_ports : &str -> &str -> Option Cage -> Ports
+live_ports program project cage = Ports {
   guard = Arc::new (LiveGuard {
     program = program.to_string (),
   }),
   procs = Arc::new (LiveProcs {
     children = Arc::new (Mutex::new (HashMap::new ())),
     dir = state_dir (),
+    cage,
+    cells = Arc::new (Mutex::new (HashMap::new ())),
   }),
   clock = Arc::new (LiveClock {
     origin = Instant::now (),
+  }),
+  rules = Arc::new (LiveRules {
+    project = project.to_string (),
   }),
 }
 
@@ -123,28 +202,41 @@ step srv fibers pending = sync (move \-> heard (&srv) (&fibers) (&pending))
 
 -- The server on `ports` until stdin ends. Then every job still running is
 -- sent SIGTERM, which ends the calls waiting on them, and every call still
--- being answered is answered before the server exits.
+-- being answered is answered before the server exits. Meanwhile the patrol
+-- keeps raw files under their cap; at the end the raw files of jobs whose
+-- report nobody read are deleted.
 pub serve : Ports -> String -> ExitCode
 serve ports cwd =
   Ok rt = runtime () else return ExitCode::from 1
   fibers  = Arc::new (Runtime::from_executor (Arc::new (id_effect::TokioExecutor::new (rt.handle ().clone ()))))
   srv     = server_of ports cwd
   pending = Arc::new (Mutex::new (Vec::new ())) : Pending
+  patrol_fiber = fibers.fork (patrol (srv.clone ()))
   loop_srv = srv.clone ()
   loop_rt  = Arc::clone (&fibers)
   loop_pen = Arc::clone (&pending)
   _served  = fibers.block_on (Effect::repeat (move \-> step (loop_srv.clone ()) (Arc::clone (&loop_rt)) (Arc::clone (&loop_pen))) ((Schedule::forever ()).while_input (\more -> *more)))
-  _stopped = fibers.block_on (stop_all srv)
+  patrol_fiber.interrupt_now ()
+  _stopped = fibers.block_on (stop_all (srv.clone ()))
   calls    = std::mem::take (&mut *(pending.lock ().unwrap_or_else PoisonError::into_inner))
   _joined  = fibers.block_on ((Stream::from_iterable calls).run_for_each (\f -> f.join ()))
+  _swept   = fibers.block_on (unread srv)
   rt.shutdown_background ()
   ExitCode::SUCCESS
 
--- `vrun mcp`: the server in this directory, judged by the vctx on PATH.
+-- `vrun mcp`: the server in this directory, judged by the vctx on PATH and by
+-- the permission rules of the project Claude Code names (CLAUDE_PROJECT_DIR),
+-- else of this directory. It first moves into a cage: a systemd scope of its
+-- own with Delegate=yes, where each job gets a cgroup with its memory cap, so
+-- that no command waits for a scope of its own. Without one (no user systemd,
+-- or VRUN_NO_CAGE=1) each command runs in a scope of its own instead.
 pub mcp : ExitCode
 mcp =
-  cwd = ((std::env::current_dir ()).map (\d -> d.to_string_lossy ().into_owned ())).unwrap_or (.to_string "/")
-  serve (live_ports "vctx") cwd
+  recage ()
+  cage    = caged ()
+  cwd     = ((std::env::current_dir ()).map (\d -> d.to_string_lossy ().into_owned ())).unwrap_or (.to_string "/")
+  project = (((std::env::var "CLAUDE_PROJECT_DIR").ok ()).filter (\p -> !(p.is_empty ()))).unwrap_or (cwd.clone ())
+  serve (live_ports "vctx" (&project) cage) cwd
 
 rust """
   fn runtime() -> std::io::Result<tokio::runtime::Runtime> {
@@ -184,38 +276,170 @@ rust """
       }
   }
 
-  /// Start `launch` with stdout and stderr in a new raw file, in a process group of its own.
-  fn spawned(children: &Mutex<HashMap<u32, Child>>, dir: Option<&std::path::Path>, launch: &Launch) -> Result<Spawned, String> {
+  /// A cgroup this server owns: its systemd scope, made with Delegate=yes. Each job gets a
+  /// child cgroup with the memory cap of the job; the server itself sits in the child server
+  /// (a cgroup with children may hold no process).
+  #[derive(Clone, Debug)]
+  pub struct Cage {
+      pub root: std::path::PathBuf,
+  }
+
+  /// The scope that makes the cage: its unit name is in VRUN_CAGE, so that only a server
+  /// started by recage takes a cgroup for its own.
+  const CAGE_ENV: &str = "VRUN_CAGE";
+
+  /// Start again inside a scope of our own with Delegate=yes (same pid, same stdio), unless
+  /// already in one, turned off by VRUN_NO_CAGE, or systemd-run cannot make one: then go on
+  /// as we are. A probe first, so that a systemd-run that fails cannot take the server down.
+  pub fn recage() {
       use std::os::unix::process::CommandExt;
-      let (program, args) = launch.argv.split_first().ok_or("an empty command")?;
+      let off = std::env::var_os("VRUN_NO_CAGE").is_some_and(|v| !v.is_empty() && v != "0");
+      if std::env::var_os(CAGE_ENV).is_some() || off {
+          return;
+      }
+      let scope = ["--user", "--scope", "-q", "--slice=agents.slice", "-p", "Delegate=yes"];
+      let probe = std::process::Command::new("systemd-run")
+          .args(scope)
+          .args(["--", "true"])
+          .stdin(Stdio::null())
+          .stdout(Stdio::null())
+          .stderr(Stdio::null())
+          .status();
+      let Ok(me) = std::env::current_exe() else { return };
+      if !probe.is_ok_and(|s| s.success()) {
+          return;
+      }
+      let unit = format!("vrun-mcp-{}.scope", std::process::id());
+      // exec only returns when it failed; then the server runs uncaged.
+      let _failed = std::process::Command::new("systemd-run")
+          .args(scope)
+          .arg(format!("--unit={unit}"))
+          .arg("--")
+          .arg(me)
+          .arg("mcp")
+          .env(CAGE_ENV, &unit)
+          .exec();
+  }
+
+  /// The cage, when this process is the server recage started in its scope: the server
+  /// moved into server, the memory controller on for the jobs. Anything else: None.
+  pub fn caged() -> Option<Cage> {
+      let unit = std::env::var(CAGE_ENV).ok()?;
+      // SAFETY: called first thing in mcp, before any thread exists.
+      unsafe { std::env::remove_var(CAGE_ENV) };
+      let text = std::fs::read_to_string("/proc/self/cgroup").ok()?;
+      let path = text.lines().find_map(|l| l.strip_prefix("0::"))?.trim();
+      if !path.ends_with(&format!("/{unit}")) {
+          return None;
+      }
+      let root = std::path::Path::new("/sys/fs/cgroup").join(path.trim_start_matches('/'));
+      let server = root.join("server");
+      std::fs::create_dir_all(&server).ok()?;
+      std::fs::write(server.join("cgroup.procs"), std::process::id().to_string()).ok()?;
+      std::fs::write(root.join("cgroup.subtree_control"), "+memory").ok()?;
+      Some(Cage { root })
+  }
+
+  /// The memory of this host in bytes, for a MemoryMax given as a share.
+  fn mem_total() -> u64 {
+      let text = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
+      let kb = text
+          .lines()
+          .find_map(|l| l.strip_prefix("MemTotal:"))
+          .and_then(|v| v.trim().trim_end_matches("kB").trim().parse::<u64>().ok());
+      kb.map_or(u64::MAX, |kb| kb.saturating_mul(1024))
+  }
+
+  /// A new cgroup for job `tag` with the memory cap, no swap, and an OOM that takes the whole
+  /// job; and its cgroup.procs, open for the child to move itself into.
+  fn cell(cage: &Cage, tag: &str, memory: &str) -> std::io::Result<(std::path::PathBuf, std::fs::File)> {
+      let dir = cage.root.join(format!("job-{tag}"));
+      std::fs::create_dir(&dir)?;
+      let set = [
+          ("memory.max", cgroup_memory(memory, mem_total())),
+          ("memory.swap.max", "0".to_string()),
+          ("memory.oom.group", "1".to_string()),
+      ];
+      let made = set
+          .iter()
+          .try_for_each(|(name, value)| std::fs::write(dir.join(name), value))
+          .and_then(|()| std::fs::OpenOptions::new().write(true).open(dir.join("cgroup.procs")));
+      match made {
+          Ok(procs) => Ok((dir, procs)),
+          Err(e) => {
+              let _ = std::fs::remove_dir(&dir);
+              Err(e)
+          }
+      }
+  }
+
+  /// Start `launch` with stdout and stderr in a new raw file, in a process group of its own.
+  /// In a cage, a `scoped` command runs in a cgroup of the cage instead of a scope of its
+  /// own; when that cgroup cannot be made, in its own scope as asked.
+  fn spawned(
+      children: &Mutex<HashMap<u32, Child>>,
+      cells: &Mutex<HashMap<u32, std::path::PathBuf>>,
+      cage: Option<&Cage>,
+      dir: Option<&std::path::Path>,
+      launch: &Launch,
+  ) -> Result<Spawned, String> {
+      use std::os::unix::io::AsRawFd;
+      use std::os::unix::process::CommandExt;
+      let caged = match (cage, unscoped(&launch.argv)) {
+          (Some(cage), Some(inner)) => cell(cage, &launch.tag, &launch.memory).ok().map(|c| (inner, c)),
+          _ => None,
+      };
+      let argv = caged.as_ref().map_or(&launch.argv, |(inner, _)| inner);
+      let (program, args) = argv.split_first().ok_or("an empty command")?;
       let dir = dir.ok_or("neither XDG_STATE_HOME nor HOME is set, so there is no place for the raw output")?;
       let spill = create_tagged(dir, &launch.tag).map_err(|e| format!("the raw output file: {e}"))?;
       let out = handle(&spill).map_err(|e| format!("the raw output file: {e}"))?;
       let err = handle(&spill).map_err(|e| format!("the raw output file: {e}"))?;
-      let child = std::process::Command::new(program)
+      let mut command = std::process::Command::new(program);
+      command
           .args(args)
           .current_dir(&launch.cwd)
           .stdin(Stdio::null())
           .stdout(out)
           .stderr(err)
-          .process_group(0)
-          .spawn();
+          .env_remove(CAGE_ENV)
+          .process_group(0);
+      if let Some((_, (_, procs))) = &caged {
+          let fd = procs.as_raw_fd();
+          // SAFETY: write(2) on an open descriptor is async-signal-safe; "0" moves the
+          // child itself into the cgroup of the job before it runs the command.
+          unsafe {
+              command.pre_exec(move || match libc::write(fd, b"0".as_ptr().cast(), 1) {
+                  n if n < 0 => Err(std::io::Error::last_os_error()),
+                  _ => Ok(()),
+              });
+          }
+      }
+      let child = command.spawn();
       let log = spill.path.to_string_lossy().into_owned();
       match child {
           Ok(child) => {
               let pid = child.id();
               children.lock().unwrap_or_else(PoisonError::into_inner).insert(pid, child);
+              if let Some((_, (cell, _))) = caged {
+                  cells.lock().unwrap_or_else(PoisonError::into_inner).insert(pid, cell);
+              }
               Ok(Spawned { pid, log })
           }
           Err(e) => {
+              let why = format!("{program}: {e}");
               let _ = std::fs::remove_file(&log);
-              Err(format!("{program}: {e}"))
+              if let Some((_, (cell, _))) = caged {
+                  let _ = std::fs::remove_dir(cell);
+              }
+              Err(why)
           }
       }
   }
 
-  /// How the child ended, once it has; reaped then. A pid that is not ours has ended.
-  fn polled(children: &Mutex<HashMap<u32, Child>>, pid: u32) -> Option<Ended> {
+  /// How the child ended, once it has; reaped then, and its cgroup removed (it stays while
+  /// something the job left behind still runs in it). A pid that is not ours has ended.
+  fn polled(children: &Mutex<HashMap<u32, Child>>, cells: &Mutex<HashMap<u32, std::path::PathBuf>>, pid: u32) -> Option<Ended> {
       use std::os::unix::process::ExitStatusExt;
       let mut held = children.lock().unwrap_or_else(PoisonError::into_inner);
       let Some(child) = held.get_mut(&pid) else {
@@ -230,6 +454,9 @@ rust """
           Err(_) => Ended::Code(-1),
       };
       held.remove(&pid);
+      if let Some(cell) = cells.lock().unwrap_or_else(PoisonError::into_inner).remove(&pid) {
+          let _ = std::fs::remove_dir(cell);
+      }
       Some(ended)
   }
 
@@ -293,6 +520,7 @@ launch_of cwd tag command = Launch {
   argv = ((["bash", "-c", command].iter ()).map (\s -> s.to_string ())).collect (),
   cwd = cwd.to_string (),
   tag = tag.to_string (),
+  memory = String::new (),
 }
 
 -- Poll until the process ended, for at most ten seconds.
@@ -315,6 +543,8 @@ test "live processes: output in the raw file, the exit code, a signal to the gro
   procs = LiveProcs {
     children = Arc::new (Mutex::new (HashMap::new ())),
     dir = Some (dir.join "raw"),
+    cage = None,
+    cells = Arc::new (Mutex::new (HashMap::new ())),
   }
   s = (done_with (procs.spawn (launch_of (&state) "a" "pwd; echo err >&2; exit 3"))).expect "spawned"
   assert_eq! \-> ended_of (&procs) s.pid \-> Ended::Code 3
@@ -322,6 +552,12 @@ test "live processes: output in the raw file, the exit code, a signal to the gro
   text = done_with (procs.read (s.log.clone ()))
   want = format! \-> "{state}\nerr\n"
   assert_eq! \-> text \-> want
+  assert_eq! \-> done_with (procs.size (s.log.clone ())) \-> (u64::try_from (want.len ())).unwrap_or_default ()
+  done_with (procs.trim (s.log.clone ()) 3)
+  assert_eq! \-> done_with (procs.read (s.log.clone ())) \-> (want.get (0..3)).unwrap_or_default ()
+  done_with (procs.trim (s.log.clone ()) 10)
+  assert_eq! \-> done_with (procs.size (s.log.clone ())) \-> 3
+  assert_eq! \-> head_of (&s.log) 2 \-> (want.get (0..2)).unwrap_or_default ()
   done_with (procs.forget (s.log.clone ()))
   assert! \-> !((std::path::Path::new (&s.log)).exists ())
   k = (done_with (procs.spawn (launch_of (&state) "b" "sleep 30 & wait"))).expect "spawned"
@@ -332,17 +568,21 @@ test "live processes: output in the raw file, the exit code, a signal to the gro
     argv = Vec::new (),
     cwd = state.clone (),
     tag = .to_string "c",
+    memory = String::new (),
   }
   assert! \-> (done_with (procs.spawn empty)).is_err ()
   bad = Launch {
     argv = [.to_string "/nothing/here"].to_vec (),
     cwd = state.clone (),
     tag = .to_string "e",
+    memory = String::new (),
   }
   assert! \-> (done_with (procs.spawn bad)).is_err ()
   nowhere = LiveProcs {
     children = Arc::new (Mutex::new (HashMap::new ())),
     dir = None,
+    cage = None,
+    cells = Arc::new (Mutex::new (HashMap::new ())),
   }
   assert! \-> (done_with (nowhere.spawn (launch_of (&state) "f" "true"))).is_err ()
   (std::fs::remove_dir_all (&dir)).ok ()
@@ -352,4 +592,30 @@ test "the live clock moves, and the live ports are put together"
     origin = Instant::now (),
   }
   assert! \-> done_with (clock.now ()) < 60000
-  _ports = live_ports "vctx"
+  _ports = live_ports "vctx" "/" None
+
+test "the live rules: the project's settings, unreadable files, Claude Code's command line"
+  dir = scratch "rules"
+  (std::fs::create_dir_all (dir.join ".claude")).expect "a .claude directory"
+  (std::fs::write (dir.join ".claude/settings.json") "{{\"permissions\":{{\"deny\":[\"Bash(zz-vrun-test *)\"]}}}}").expect "written"
+  (std::fs::create_dir_all (dir.join ".claude/settings.local.json")).expect "a directory where a file should be"
+  rules = LiveRules {
+    project = dir.to_string_lossy ().into_owned (),
+  }
+  p = done_with (rules.load ())
+  assert! \-> p.deny.iter ().any (\r -> r.text == "Bash(zz-vrun-test *)")
+  assert! \-> (p.broken.clone ()).is_some_and (\b -> b.contains "settings.local.json could not be read")
+  assert_eq! \-> read_settings (&(dir.join "nothing.json").to_string_lossy ().into_owned ()) \-> None
+  assert_eq! \-> cmdline_words ("claude\u{0}--permission-mode\u{0}plan\u{0}".as_bytes ()) \-> [.to_string "claude", .to_string "--permission-mode", .to_string "plan"].to_vec ()
+  assert_eq! \-> started_in (std::process::id ()) \-> None
+  assert_eq! \-> started_in 0 \-> None
+  (std::fs::remove_dir_all (&dir)).ok ()
+
+test "the patrol runs on a runtime until it is interrupted"
+  rt     = runtime ().expect "a runtime"
+  fibers = Runtime::from_executor (Arc::new (id_effect::TokioExecutor::new (rt.handle ().clone ())))
+  f      = fibers.fork (patrol (server_of (live_ports "vctx" "/" None) (.to_string "/")))
+  std::thread::sleep (Duration::from_millis 20)
+  assert! \-> !(f.is_done ())
+  f.interrupt_now ()
+  rt.shutdown_background ()

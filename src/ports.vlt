@@ -1,11 +1,14 @@
 -- The capabilities `vrun mcp` touches the world through: the credential guard,
--- processes and their raw files, and time. Each is a trait whose methods
--- return an Effect, held as `Arc dyn` in `Ports`. `host.vlt` has the live ones;
--- `serve.vlt`'s tests run the whole server on in-memory ones.
+-- the permission rules, processes and their raw files, and time. Each is a
+-- trait whose methods return an Effect, held as `Arc dyn` in `Ports`.
+-- `host.vlt` has the live ones; `serve.vlt`'s tests run the whole server on
+-- in-memory ones.
 
 import std::sync::Arc
 
 import id_effect::{Effect, Never}
+
+import crate::perms::Policy
 
 -- How a command ended: its exit code, or the signal that killed it.
 @derive Debug Clone Copy PartialEq Eq
@@ -20,13 +23,14 @@ pub data Judged
   = Allowed String
   | Refused String
 
--- One command to start: its argv, the directory it runs in, and a tag that
--- names its raw file.
+-- One command to start: its argv, the directory it runs in, a tag that names
+-- its raw file, and its memory cap (in the argv too, as systemd-run's MemoryMax).
 @derive Debug Clone PartialEq Eq
 pub data Launch
-  pub argv (Vec String)
-  pub cwd  String
-  pub tag  String
+  pub argv   (Vec String)
+  pub cwd    String
+  pub tag    String
+  pub memory String
 
 -- A started command: its process id, and the raw file its stdout and stderr
 -- both go to.
@@ -40,13 +44,20 @@ pub class Guard
   judge : &Self -> String -> String -> Effect Judged Never
 
 -- Processes: start one, ask whether it ended, signal its process group, and
--- read or delete its raw file.
+-- read (at most FILE_BYTES of it), delete, measure or cut its raw file.
 pub class Procs
   spawn : &Self -> Launch -> Effect (Result Spawned String) Never
   poll : &Self -> u32 -> Effect (Option Ended) Never
   signal : &Self -> u32 -> i32 -> Effect () Never
   read : &Self -> String -> Effect String Never
   forget : &Self -> String -> Effect () Never
+  size : &Self -> String -> Effect u64 Never
+  trim : &Self -> String -> u64 -> Effect () Never
+
+-- The session's Bash permission rules (Claude Code's settings files and mode),
+-- read afresh for each command.
+pub class Rules
+  load : &Self -> Effect Policy Never
 
 -- Milliseconds since some fixed moment, and a pause.
 pub class Clock
@@ -58,3 +69,4 @@ pub data Ports
   pub guard (Arc (dyn Guard + Send + Sync))
   pub procs (Arc (dyn Procs + Send + Sync))
   pub clock (Arc (dyn Clock + Send + Sync))
+  pub rules (Arc (dyn Rules + Send + Sync))

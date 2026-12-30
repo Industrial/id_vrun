@@ -78,6 +78,26 @@ scoped memory command =
   argv.push (command.to_string ())
   argv
 
+-- The command inside a `scoped` argv, what follows its `--`: run in a cgroup
+-- of the server's own instead of a scope of its own. None for any other argv.
+pub unscoped : &[String] -> Option (Vec String)
+unscoped argv =
+  | (argv.first ()).is_some_and (\a -> a == "systemd-run") =
+    at = argv.iter ().position (\a -> a == "--")
+    at.and_then (\p -> (argv.get ((p + 1)..argv.len ())).map (\r -> r.to_vec ()))
+  | _                                                     = None
+
+-- A cgroup's memory.max for what systemd's MemoryMax takes: infinity is max,
+-- a share is of `total` bytes, the rest as written (the kernel reads K, M, G
+-- and T as systemd does).
+pub cgroup_memory : &str -> u64 -> String
+cgroup_memory m total =
+  | m == "infinity"              = .to_string "max"
+  | m.strip_suffix '%' is Some p =
+    share = (p.parse ()).unwrap_or 100 : u64
+    "{total / 100 * share}"
+  | _                            = m.to_string ()
+
 -- The filter for a shell command, picked as the hook picks it: none for a
 -- shape the hook leaves alone; the one filter all its parts share, or tools
 -- for cargo and tools together (tools leaves out what cargo does and more).
@@ -133,6 +153,7 @@ decided h command =
 -- first, so a quick command is not kept waiting.
 pub pause : u64 -> u64
 pause elapsed =
+  | elapsed < 100   = 1
   | elapsed < 1000  = 5
   | elapsed < 10000 = 50
   | _               = 200
@@ -338,6 +359,13 @@ test "memory sizes systemd takes, and nothing else"
 test "every command runs in its own scope under a memory cap, with no swap"
   assert_eq! \-> scoped "8G" "cargo test && echo 'a b'" \-> ["systemd-run", "--user", "--scope", "-q", "--slice=agents.slice", "-p", "MemoryMax=8G", "-p", "MemorySwapMax=0", "--", "bash", "-c", "cargo test && echo 'a b'"].to_vec ()
 
+test "a scoped argv, taken apart for the server's own cgroup"
+  assert_eq! \-> unscoped (&scoped "8G" "a && b") \-> Some ([.to_string "bash", .to_string "-c", .to_string "a && b"].to_vec ())
+  assert_eq! \-> unscoped (&[.to_string "bash", .to_string "-c", .to_string "x"]) \-> None
+  assert_eq! \-> unscoped (&[.to_string "systemd-run", .to_string "--user"]) \-> None
+  assert_eq! \-> unscoped (&[]) \-> None
+  assert_eq! \-> [cgroup_memory "8G" 1000, cgroup_memory "infinity" 1000, cgroup_memory "50%" 1000, cgroup_memory "x%" 1000] \-> [.to_string "8G", .to_string "max", .to_string "500", .to_string "1000"]
+
 test "the filter is picked as the hook picks it"
   assert_eq! \-> kind_for "cargo test" \-> Kind::Cargo
   assert_eq! \-> kind_for "cd x && git status" \-> Kind::Status
@@ -371,7 +399,7 @@ test "the guard's answer: silence allows, a rewrite is run, anything else refuse
   assert! \-> matches!(killed, Judged::Refused(ref w) if w.contains("a signal"))
 
 test "waits are short at first"
-  assert_eq! \-> [pause 0, pause 5000, pause 60000] \-> [5, 50, 200]
+  assert_eq! \-> [pause 0, pause 500, pause 5000, pause 60000] \-> [1, 5, 50, 200]
 
 test "the jobs table: numbers, the first end, why, the report"
   mut jobs = Jobs::default ()
