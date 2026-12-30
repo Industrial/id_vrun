@@ -194,11 +194,25 @@ before the credential guard, and once more to the command the guard rewrote:
   `.claude/settings.json` and `.claude/settings.local.json` (the project is
   `CLAUDE_PROJECT_DIR`, else the server's directory), and
   `/etc/claude-code/managed-settings.json`, read afresh for each command. A settings file
-  that cannot be read or is not JSON refuses every command (fail closed).
-- **The mode.** `VRUN_PERMISSION_MODE`, else the `--permission-mode` (or
-  `--dangerously-skip-permissions`) of the Claude Code process that started the server,
-  else `defaultMode` from the settings; `disableBypassPermissionsMode: "disable"` turns
-  bypass off.
+  that cannot be read or is not JSON refuses every command (fail closed). A deny rule
+  on the whole tool (`Bash`, `Bash()`, `Bash(*)`) is how the built-in Bash tool is
+  switched off when vrun takes it over, so it denies no command here; to deny every
+  command, deny `mcp__vrun__run`.
+- **The mode.** The mode the session is in for this call, else `VRUN_PERMISSION_MODE`,
+  else the `--permission-mode` (or `--dangerously-skip-permissions`) of the Claude Code
+  process that started the server, else `defaultMode` from the settings;
+  `disableBypassPermissionsMode: "disable"` turns bypass off. Claude Code tells an MCP
+  server nothing when the mode changes (shift+tab), but its PreToolUse hook input has
+  `permission_mode` and the call's `tool_use_id`, the id the server gets as
+  `_meta["claudecode/toolUseId"]` in `tools/call`. So with `vrun hook pre-tool-use` on the
+  matcher `mcp__vrun__run`, the hook leaves the mode of each call in
+  `$XDG_RUNTIME_DIR/vrun/modes/<tool_use_id>` (0600, in a 0700 directory; files older
+  than an hour go) and the server takes it, and removes it, when the call arrives.
+  Without the hook, the other sources decide, as before.
+
+  ```json
+  {"hooks": {"PreToolUse": [{"matcher": "mcp__vrun__run", "hooks": [{"type": "command", "command": "vrun hook pre-tool-use"}]}]}}
+  ```
 - **Matching, as Claude Code documents it.** `*` matches any text anywhere; a trailing
   ` *` (or `:*`) also matches the bare command (`Bash(ls *)` matches `ls`, not `lsof`;
   `Bash(ls*)` matches both). The command is split at `&&`, `||`, `;`, `|`, `|&`, `&` and
@@ -209,27 +223,33 @@ before the credential guard, and once more to the command the guard rewrote:
   every part. A command that cannot be split (an open quote, a here-document) is matched
   whole for deny and ask and is never allowed part by part.
 - **What happens.** Deny refuses (`refused: denied by Bash(git push *) in …`). Ask
-  refuses with "needs the user's approval": MCP cannot prompt, so the agent asks the user
-  or runs that command with the Bash tool, which prompts. A command no rule allows runs
-  in bypassPermissions; is refused in dontAsk; and in default, acceptEdits, plan and auto
-  is refused as an ask, unless it is a read-only command Claude Code runs without asking
-  (`ls`, `cat`, `grep`, `find` without `-exec`/`-delete`, `git status`/`log`/`diff`/`show`,
-  …, without a redirection or a path outside the directory; acceptEdits adds `mkdir`,
-  `touch`, `mv`, `cp`).
+  asks the user through MCP elicitation (`elicitation/create`, form mode: allow or deny,
+  and an optional reason the agent is told), once per call, after the credential guard
+  (whose refusals are never put to the user). Allow runs it; deny, decline, cancel, an
+  error or no answer in 600 s refuses with what the user said (`… Not run: the user
+  denied it: use trash.`). A client that does not offer elicitation in `initialize` (or
+  in a request's `_meta`) gets the refusal "needs the user's approval" instead, and the
+  agent asks the user. `claude -p` offers elicitation but cancels every request at once,
+  so there an ask is refused. A command no rule allows runs in bypassPermissions; is
+  refused in dontAsk; and in default, acceptEdits, plan and auto is an ask, unless it is
+  a read-only command Claude Code runs without asking (`ls`, `cat`, `grep`, `find`
+  without `-exec`/`-delete`, `git status`/`log`/`diff`/`show`, …, without a redirection
+  or a path outside the directory; acceptEdits adds `mkdir`, `touch`, `mv`, `cp`).
 
 Where it differs from the Bash tool:
 
-1. An ask rule refuses even in bypassPermissions (Claude Code prompts for ask rules in
-   every mode); there is no prompt, only a refusal that says so.
-2. The mode is read when the server starts. A mode changed later in the session
-   (shift+tab) is not seen unless `VRUN_PERMISSION_MODE` is set.
-3. auto mode's classifier is not run: what no rule allows is refused as an ask.
+1. The prompt is vrun's elicitation form, not Claude Code's permission dialog: it
+   allows one call, and has no "don't ask again" that writes an allow rule.
+2. Without the hook on `mcp__vrun__run`, a mode changed in the session (shift+tab) is
+   not seen unless `VRUN_PERMISSION_MODE` is set.
+3. auto mode's classifier is not run: what no rule allows is an ask.
 4. The read-only list and the safe environment variables are an approximation of
    Claude Code's (which is not published in full); the paths of redirections are not
    checked, any redirection makes a command not read-only.
 5. Deny and ask rules see the command as written and as the guard rewrote it
    (`cat a` → `vctx read a`); allow rules see what runs.
 6. A broken settings file refuses everything, where Claude Code reports it and goes on.
+7. A deny rule on the whole Bash tool denies nothing here (see "Where from").
 
 ## Measured
 

@@ -1,10 +1,13 @@
 -- The capabilities `vrun mcp` touches the world through: the credential guard,
--- the permission rules, processes and their raw files, and time. Each is a
+-- the permission rules, the user (MCP elicitation), processes and their raw
+-- files, and time. Each is a
 -- trait whose methods return an Effect, held as `Arc dyn` in `Ports`.
 -- `host.vlt` has the live ones; `serve.vlt`'s tests run the whole server on
 -- in-memory ones.
 
 import std::sync::Arc
+
+import serde_json::Value
 
 import id_effect::{Effect, Never}
 
@@ -55,9 +58,16 @@ pub class Procs
   trim : &Self -> String -> u64 -> Effect () Never
 
 -- The session's Bash permission rules (Claude Code's settings files and mode),
--- read afresh for each command.
+-- read afresh for each command; the call's tool-use id (Claude Code's
+-- `_meta.claudecode/toolUseId`) finds the mode the session was in for it.
 pub class Rules
-  load : &Self -> Effect Policy Never
+  load : &Self -> Option String -> Effect Policy Never
+
+-- The user, through MCP elicitation: send `elicitation/create` with these
+-- params and answer the client's response message whole (its `result` or
+-- `error`), or a made-up `error` when none came in time.
+pub class Prompt
+  ask : &Self -> Value -> Effect Value Never
 
 -- Milliseconds since some fixed moment, and a pause.
 pub class Clock
@@ -69,4 +79,5 @@ pub data Ports
   pub guard (Arc (dyn Guard + Send + Sync))
   pub procs (Arc (dyn Procs + Send + Sync))
   pub clock (Arc (dyn Clock + Send + Sync))
-  pub rules (Arc (dyn Rules + Send + Sync))
+  pub rules  (Arc (dyn Rules + Send + Sync))
+  pub prompt (Arc (dyn Prompt + Send + Sync))

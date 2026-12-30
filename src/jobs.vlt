@@ -22,7 +22,8 @@ pub const GRACE : u64 = 2000
 -- The longest command `jobs` shows of each job.
 pub const SHOWN : usize = 60
 
--- What a `run` call asks for. `timeout` is in milliseconds.
+-- What a `run` call asks for. `timeout` is in milliseconds; `tool_use` is
+-- Claude Code's id of the call (from `_meta`, not the arguments).
 @derive Debug Clone PartialEq Eq
 pub data Ask
   pub command    String
@@ -30,13 +31,15 @@ pub data Ask
   pub timeout    u64
   pub background bool
   pub memory     String
+  pub tool_use   (Option String)
 
 str_of : &Value -> &str -> Option String
 str_of args key = ((args.get key).and_then (\v -> v.as_str ())).map (\s -> s.to_string ())
 
--- The arguments of a `run` call, `here` the server's directory.
-pub asked : &Value -> &str -> Result Ask String
-asked args here =
+-- The arguments of a `run` call, `here` the server's directory, `tool_use`
+-- Claude Code's id of the call.
+pub asked : &Value -> &str -> Option String -> Result Ask String
+asked args here tool_use =
   command    = (str_of args "command").unwrap_or_default ()
   dir        = (str_of args "cwd").unwrap_or_default ()
   secs       = ((args.get "timeout_s").and_then (\v -> v.as_u64 ())).unwrap_or DEFAULT_TIMEOUT
@@ -51,6 +54,7 @@ asked args here =
     timeout = secs * 1000,
     background,
     memory,
+    tool_use,
   })
 
 -- `dir` against `here`: absolute as it is, relative below `here`.
@@ -335,16 +339,17 @@ job_of id command ended = Job {
 test "a run's arguments: defaults, limits, and a directory below the server's"
   here = "/srv/w"
   v    = serde_json::json!({"command": "cargo test"})
-  a    = (asked (&v) here).expect "asked"
+  a    = (asked (&v) here (Some (.to_string "toolu_1"))).expect "asked"
+  assert_eq! \-> a.tool_use.as_deref () \-> Some "toolu_1"
   assert_eq! \-> (a.cwd.as_str (), a.timeout, a.background, a.memory.as_str ()) \-> ("/srv/w", 120000, false, "8G")
   w = serde_json::json!({"command": "x", "cwd": "sub", "timeout_s": 5, "background": true, "memory_max": "512M"})
-  b = (asked (&w) here).expect "asked"
+  b = (asked (&w) here None).expect "asked"
   assert_eq! \-> (b.cwd.as_str (), b.timeout, b.background, b.memory.as_str ()) \-> ("/srv/w/sub", 5000, true, "512M")
   assert_eq! \-> joined here "/abs" \-> "/abs"
-  assert! \-> (asked (&serde_json::json!({"command": "  "})) here).is_err ()
-  assert! \-> (asked (&serde_json::json!({"command": "x", "timeout_s": 0})) here).is_err ()
-  assert! \-> (asked (&serde_json::json!({"command": "x", "timeout_s": 601})) here).is_err ()
-  assert! \-> (asked (&serde_json::json!({"command": "x", "memory_max": "8G -p X=1"})) here).is_err ()
+  assert! \-> (asked (&serde_json::json!({"command": "  "})) here None).is_err ()
+  assert! \-> (asked (&serde_json::json!({"command": "x", "timeout_s": 0})) here None).is_err ()
+  assert! \-> (asked (&serde_json::json!({"command": "x", "timeout_s": 601})) here None).is_err ()
+  assert! \-> (asked (&serde_json::json!({"command": "x", "memory_max": "8G -p X=1"})) here None).is_err ()
 
 test "memory sizes systemd takes, and nothing else"
   mut good = ["8G", "512M", "1024", "50%", "infinity", "2T", "64K"].iter ()

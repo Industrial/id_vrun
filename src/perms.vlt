@@ -20,10 +20,11 @@
 --   - Deny wins over ask, ask over allow.
 --
 -- What is left decides by the mode, as the built-in would: bypassPermissions
--- runs it, dontAsk denies it, any other mode would prompt. MCP has no prompt,
--- so "would prompt" (an ask rule included) is a refusal that tells the agent to
--- ask the user. README "Permissions" lists every place this differs from the
--- built-in.
+-- runs it, dontAsk denies it, any other mode would prompt. "Would prompt" (an
+-- ask rule included) asks the user through MCP elicitation when the client
+-- offers it (`elicitation`, `consent` below), and is a refusal that tells the
+-- agent to ask the user when it does not. README "Permissions" lists every
+-- place this differs from the built-in.
 
 import serde_json::Value
 
@@ -576,7 +577,44 @@ first_hit rules texts =
   hit
 
 asking : String -> String -> String
-asking text why = "`{text}` needs the user's approval ({why}). vrun cannot prompt: ask the user, or run it with the Bash tool, which prompts."
+asking text why = "`{text}` needs the user's approval ({why})."
+
+-- Added to an ask's refusal when the client cannot be asked.
+pub const NO_PROMPT : &str = "This client cannot prompt (no MCP elicitation): ask the user to approve it."
+
+-- Whether a client's capabilities let a server ask in form mode: `elicitation`
+-- with `form`, or bare (which means form).
+pub can_elicit : &Value -> bool
+can_elicit caps =
+  e = &caps["elicitation"]
+  e.is_object () && ((e.get "form").is_some () || (e.get "url").is_none ())
+
+-- The params of the `elicitation/create` that asks the user about a command:
+-- as asked, as it would run (the guard may rewrite it), why it needs asking,
+-- and where. One choice, allow or deny, and an optional reason for the agent.
+pub elicitation : &str -> &str -> &str -> &str -> Value
+elicitation asked runs why cwd =
+  shown =
+    | asked == runs = String::new ()
+    | _             = "\nIt runs as `{runs}`."
+  message = "vrun: {why}{shown}\nRun it in {cwd}?"
+  serde_json::json!({"message": message, "requestedSchema": {"type": "object", "properties": {"decision": {"type": "string", "title": "Run it?", "enum": ["allow", "deny"]}, "reason": {"type": "string", "title": "If not, why (the agent is told)"}}, "required": ["decision"]}})
+
+-- What the user answered: Ok to run it once, or why not.
+pub consent : &Value -> Result () String
+consent reply =
+  result   = &reply["result"]
+  action   = (result["action"].as_str ()).unwrap_or ""
+  decision = (result["content"]["decision"].as_str ()).unwrap_or ""
+  reason   = ((result["content"]["reason"].as_str ()).unwrap_or "").trim ()
+  failed   = ((reply["error"]["message"].as_str ()).unwrap_or "no message").to_string ()
+  | reply.get "error" is Some _               = Err "the prompt failed: {failed}"
+  | action == "accept" && decision == "allow" = Ok (())
+  | action == "accept" && reason.is_empty ()  = Err (.to_string "the user denied it")
+  | action == "accept"                        = Err "the user denied it: {reason}"
+  | action == "decline"                       = Err (.to_string "the user declined it")
+  | action == "cancel"                        = Err (.to_string "the prompt was cancelled (nobody can answer one in claude -p)")
+  | _                                         = Err (.to_string "the prompt's answer made no sense")
 
 -- Deny and ask rules only: the first rule that stops `command`.
 pub stopped : &Policy -> &str -> Verdict
@@ -645,6 +683,10 @@ policy_of files forced =
         no_bypass := no_bypass || perms["disableBypassPermissionsMode"].as_str () == Some "disable"
       | _ =
         p.broken := Some "settings file {path} is not JSON. Refused (fail closed)."
+  -- A deny rule on the whole Bash tool (`Bash`, `Bash()`, `Bash(*)`) turns the
+  -- built-in tool off: that is how the shell is handed over to vrun, so here it
+  -- denies no command. Denying every command is denying `mcp__vrun__run`.
+  p.deny.retain (\r -> r.pattern.is_some ())
   mode = (forced.or set).unwrap_or Mode::Default
   p.mode :=
     | mode == Mode::Bypass && no_bypass = Mode::Default
@@ -841,7 +883,7 @@ test "decide: deny wins over ask, ask over allow, on any part"
   assert_eq! \-> kind (decide (&p) "cd /tmp && git push -f") \-> "ask"
   assert_eq! \-> kind (decide (&p) "for f in a; do rm $f; done") \-> "deny"
   d = decide (&p) "git push"
-  assert_eq! \-> d \-> Verdict::Asked (.to_string "`git push` needs the user's approval (Bash(git push *) in s.json asks). vrun cannot prompt: ask the user, or run it with the Bash tool, which prompts.")
+  assert_eq! \-> d \-> Verdict::Asked (.to_string "`git push` needs the user's approval (Bash(git push *) in s.json asks).")
   assert_eq! \-> decide (&p) "rm x" \-> Verdict::Denied (.to_string "denied by Bash(rm *) in s.json: `rm x`")
 
 test "decide: the mode decides what no rule allows"
@@ -912,6 +954,10 @@ test "settings: rules add up, the mode is the last set, bypass can be disabled"
   assert! \-> (bad.broken.clone ()).is_some_and (\b -> b.contains "x is not JSON")
   assert_eq! \-> kind (decide (&bad) "ls") \-> "deny"
   gone = policy_of (&[(.to_string "y", Err (.to_string "permission denied"))]) None
+  off = policy_of (&[file "t" "{{\"permissions\":{{\"deny\":[\"Bash\",\"Bash(*)\",\"Bash(rm *)\"],\"ask\":[\"Bash\"]}}}}"]) None
+  assert_eq! \-> (off.deny.len (), off.ask.len ()) \-> (1, 1)
+  assert_eq! \-> kind (decide (&off) "rm x") \-> "deny"
+  assert_eq! \-> kind (decide (&off) "ls") \-> "ask"
   assert! \-> (gone.broken.clone ()).is_some_and (\b -> b.contains "y could not be read (permission denied)")
 
 test "the mode from Claude Code's command line, and the settings paths"
@@ -929,3 +975,31 @@ test "the mode from Claude Code's command line, and the settings paths"
   paths = settings_paths None "/h" "/p"
   assert_eq! \-> paths \-> [.to_string "/h/.claude/settings.json", .to_string "/p/.claude/settings.json", .to_string "/p/.claude/settings.local.json", .to_string "/etc/claude-code/managed-settings.json"].to_vec ()
   assert_eq! \-> (settings_paths (Some (.to_string "/c")) "/h" "/p")[0] \-> "/c/settings.json"
+
+test "elicitation: who can be asked, what they are asked, what their answer means"
+  assert! \-> can_elicit (&serde_json::json!({"elicitation": {"form": {}, "url": {}}}))
+  assert! \-> can_elicit (&serde_json::json!({"elicitation": {}}))
+  assert! \-> !(can_elicit (&serde_json::json!({"elicitation": {"url": {}}})))
+  assert! \-> !(can_elicit (&serde_json::json!({"roots": {}})))
+  assert! \-> !(can_elicit (&Value::Null))
+  same = elicitation "rm x" "rm x" "`rm x` needs the user's approval (r)." "/w"
+  assert_eq! \-> same["message"] \-> "vrun: `rm x` needs the user's approval (r).\nRun it in /w?"
+  assert_eq! \-> same["requestedSchema"]["required"][0] \-> "decision"
+  assert_eq! \-> same["requestedSchema"]["properties"]["decision"]["enum"][1] \-> "deny"
+  moved = elicitation "cat a" "vctx read a" "w." "/w"
+  assert_eq! \-> moved["message"] \-> "vrun: w.\nIt runs as `vctx read a`.\nRun it in /w?"
+  cases = [
+    (serde_json::json!({"result": {"action": "accept", "content": {"decision": "allow"}}}), ""),
+    (serde_json::json!({"result": {"action": "accept", "content": {"decision": "deny"}}}), "the user denied it"),
+    (serde_json::json!({"result": {"action": "accept", "content": {"decision": "deny", "reason": " not now "}}}), "the user denied it: not now"),
+    (serde_json::json!({"result": {"action": "decline"}}), "the user declined it"),
+    (serde_json::json!({"result": {"action": "cancel"}}), "the prompt was cancelled (nobody can answer one in claude -p)"),
+    (serde_json::json!({"error": {"code": -1, "message": "no"}}), "the prompt failed: no"),
+    (serde_json::json!({"error": {}}), "the prompt failed: no message"),
+    (serde_json::json!({"result": {"action": "maybe"}}), "the prompt's answer made no sense"),
+  ]
+  mut it = cases.iter ()
+  loop
+    Some (reply, want) = it.next () else break
+    got = (consent reply).err ().unwrap_or_default ()
+    assert_eq! \-> got \-> *want

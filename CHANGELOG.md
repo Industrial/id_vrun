@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- `vrun mcp` asks the user through MCP elicitation for a command an ask rule (or the mode)
+  would prompt for, when the client offers elicitation: allow runs it, anything else
+  refuses with the user's answer. Without elicitation it refuses as before (#10).
+- `vrun mcp` sees the permission mode the session is in for each call: `vrun hook
+  pre-tool-use` on `mcp__vrun__run` leaves it under `$XDG_RUNTIME_DIR/vrun/modes`, named
+  by the call's tool-use id, which the server gets in `_meta` (#9).
+
 - `vrun mcp`: an MCP server on stdio with the tools `run`, `jobs`, `wait`, `output` and
   `kill`. Each command is judged by `vctx hook pre-tool-use` first (fail closed), runs in
   a `systemd-run --user --scope` in agents.slice under MemoryMax (default 8G) with no
