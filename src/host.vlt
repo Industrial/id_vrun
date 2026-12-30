@@ -13,15 +13,20 @@
 import std::collections::HashMap
 import std::io::{BufRead, Read, Write}
 import std::process::{Child, ExitCode, Stdio}
+import std::path::{Path, PathBuf}
 import std::sync::{Arc, Mutex, PoisonError}
+import std::sync::atomic::{AtomicU64, Ordering}
 import std::time::{Duration, Instant}
 
-import id_effect::{Effect, FiberHandle, Never, Runtime, Schedule, Stream, sync}
+import serde_json::Value
 
+import id_effect::{Deferred, Effect, FiberHandle, Never, Runtime, Schedule, Stream, sync}
+
+import crate::hook::plain_id
 import crate::jobs::{cgroup_memory, payload_of, unscoped, verdict_of}
 import crate::perms::{Mode, Policy, argv_mode, mode_named, policy_of, settings_paths}
-import crate::ports::{Clock, Ended, Guard, Judged, Launch, Ports, Procs, Rules, Spawned}
-import crate::serve::{Incoming, Server, answering, incoming, patrol, server_of, stop_all, unread}
+import crate::ports::{Clock, Ended, Guard, Judged, Launch, Ports, Procs, Prompt, Rules, Spawned}
+import crate::serve::{Incoming, Server, answering, elicit_request, greeted, incoming, patrol, server_of, stop_all, unread}
 import crate::spill::{FILE_BYTES, create_tagged, handle, state_dir}
 
 -- The guard: the vctx program, found on PATH unless named.
@@ -107,22 +112,42 @@ pub data LiveRules
   pub project String
 
 instance Rules LiveRules
-  load : &Self -> Effect Policy Never
-  load it =
+  load : &Self -> Option String -> Effect Policy Never
+  load it tool_use =
     project = it.project.clone ()
-    sync (move \-> live_policy (&project))
+    sync (move \-> live_policy (&project) tool_use)
 
--- The policy now: the settings files as Claude Code reads them; the mode from
+-- The policy now: the settings files as Claude Code reads them; the mode the
+-- session was in for this call (the hook's record, below), else
 -- VRUN_PERMISSION_MODE, else from Claude Code's command line (CLAUDE_PID, else
 -- this process's parent), else from the settings.
-pub live_policy : &str -> Policy
-live_policy project =
-  home   = (std::env::var "HOME").unwrap_or_default ()
-  paths  = settings_paths ((std::env::var "CLAUDE_CONFIG_DIR").ok ()) (&home) project
-  files  = (paths.iter ().filter_map (\p -> read_settings p)).collect () : Vec (String, Result String String)
-  set    = ((std::env::var "VRUN_PERMISSION_MODE").ok ()).and_then (\m -> mode_named (&m))
-  forced = set.or_else (\-> started_in (claude_pid ()))
+pub live_policy : &str -> Option String -> Policy
+live_policy project tool_use =
+  home     = (std::env::var "HOME").unwrap_or_default ()
+  paths    = settings_paths ((std::env::var "CLAUDE_CONFIG_DIR").ok ()) (&home) project
+  files    = (paths.iter ().filter_map (\p -> read_settings p)).collect () : Vec (String, Result String String)
+  recorded = recorded_mode (modes_dir ()) tool_use
+  set      = ((std::env::var "VRUN_PERMISSION_MODE").ok ()).and_then (\m -> mode_named (&m))
+  forced   = (recorded.or set).or_else (\-> started_in (claude_pid ()))
   policy_of (&files) forced
+
+-- Claude Code tells an MCP server nothing of a mode changed in the session
+-- (shift+tab), but its PreToolUse hook input has `permission_mode` and the
+-- call's `tool_use_id`, the same id the server gets in tools/call's
+-- `_meta.claudecode/toolUseId`. So `vrun hook pre-tool-use` leaves the mode
+-- of each `mcp__vrun__run` call in a file named by that id, here, and the
+-- server takes it (and removes it) when the call arrives.
+pub modes_dir : Option PathBuf
+modes_dir = ((std::env::var_os "XDG_RUNTIME_DIR").filter (\d -> !(d.is_empty ()))).map (\d -> (PathBuf::from d).join "vrun/modes")
+
+-- The mode recorded for call `id`, its file removed.
+pub recorded_mode : Option PathBuf -> Option String -> Option Mode
+recorded_mode dir tool_use =
+  id   = (tool_use.filter (\i -> plain_id i))?
+  path = (dir?).join id
+  text = (std::fs::read_to_string (&path)).ok ()
+  (std::fs::remove_file (&path)).ok ()
+  mode_named ((text?).trim ())
 
 -- A settings file: its text, nothing when there is none, or why it could not be read.
 read_settings : &String -> Option (String, Result String String)
@@ -148,8 +173,8 @@ cmdline_words bytes = ((((bytes.split (\b -> *b == 0)).filter (\w -> !(w.is_empt
 
 -- The live capabilities, the guard being `program`, the rules those of
 -- `project`, jobs in `cage` when there is one.
-pub live_ports : &str -> &str -> Option Cage -> Ports
-live_ports program project cage = Ports {
+pub live_ports : &str -> &str -> Option Cage -> Arc LivePrompt -> Ports
+live_ports program project cage prompt = Ports {
   guard = Arc::new (LiveGuard {
     program = program.to_string (),
   }),
@@ -165,7 +190,72 @@ live_ports program project cage = Ports {
   rules = Arc::new (LiveRules {
     project = project.to_string (),
   }),
+  prompt,
 }
+
+-- The questions waiting for the user, by request id.
+type Waiting = Arc (Mutex (HashMap String (Deferred Value Never)))
+
+-- The user, through the client: each question goes out as a request on
+-- stdout; its answer is the response the stdin loop hands over (`answered`),
+-- or an error after ASK_SECS or once stdin ends (`hang_up`).
+pub data LivePrompt
+  pub waiting Waiting
+  pub next    (Arc AtomicU64)
+
+-- How long a question waits for the user.
+pub const ASK_SECS : u64 = 600
+
+pub live_prompt : LivePrompt
+live_prompt = LivePrompt {
+  waiting = Arc::new (Mutex::new (HashMap::new ())),
+  next = Arc::new (AtomicU64::new 1),
+}
+
+instance Prompt LivePrompt
+  ask : &Self -> Value -> Effect Value Never
+  ask it params =
+    waiting = Arc::clone (&it.waiting)
+    next    = Arc::clone (&it.next)
+    later   = Arc::clone (&it.waiting)
+    (sync (move \-> posed (&waiting) (&next) params)).flat_map (move \q -> awaited later q)
+
+-- The question out, under a new id; the cell its answer will come in.
+posed : &Waiting -> &AtomicU64 -> Value -> (String, Deferred Value Never)
+posed waiting next params =
+  id   = "vrun-ask-{next.fetch_add 1 Ordering::SeqCst}"
+  cell = Deferred::new ()
+  (waiting.lock ().unwrap_or_else PoisonError::into_inner).insert (id.clone ()) (cell.clone ())
+  said (elicit_request (&id) params)
+  (id, cell)
+
+awaited : Waiting -> (String, Deferred Value Never) -> Effect Value Never
+awaited waiting q =
+  id = q.0.clone ()
+  ((q.1.wait ()).timeout (Duration::from_secs ASK_SECS)).map (move \got -> settled (&waiting) (&id) got)
+
+settled : &Waiting -> &str -> Option Value -> Value
+settled waiting id got =
+  (waiting.lock ().unwrap_or_else PoisonError::into_inner).remove id
+  why = "no answer in {ASK_SECS} s"
+  got.unwrap_or_else (move \-> serde_json::json!({"error": {"message": why}}))
+
+-- A response from the client, to the question it answers if one waits.
+pub answered : &LivePrompt -> Value -> ()
+answered prompt msg =
+  id     = ((msg["id"].as_str ()).unwrap_or "").to_string ()
+  waiter = (prompt.waiting.lock ().unwrap_or_else PoisonError::into_inner).remove (&id)
+  | waiter is Some cell =
+    _first = cell.try_succeed msg
+  ()
+
+-- stdin ended: every question still waiting ends, unanswered.
+pub hang_up : &LivePrompt -> ()
+hang_up prompt =
+  all  = std::mem::take (&mut *(prompt.waiting.lock ().unwrap_or_else PoisonError::into_inner))
+  gone = serde_json::json!({"error": {"message": "the client went away"}})
+  _n   = ((all.into_values ()).filter (\cell -> cell.try_succeed (gone.clone ()))).count ()
+  ()
 
 -- One answer line on stdout, whole.
 said : String -> ()
@@ -180,33 +270,40 @@ said text =
 -- The calls still being answered.
 type Pending = Arc (Mutex (Vec (FiberHandle () Never)))
 
--- One request: false once stdin has ended. A tool call is a fiber of its own,
--- kept in `pending` until it is done.
-heard : &Server -> &Runtime -> &Pending -> bool
-heard srv fibers pending =
+-- One message: false once stdin has ended. A tool call is a fiber of its own,
+-- kept in `pending` until it is done; a response goes to the question it
+-- answers.
+heard : &Server -> &Runtime -> &Pending -> &LivePrompt -> bool
+heard srv fibers pending prompt =
   mut line = String::new ()
   read     = ((std::io::stdin ()).lock ()).read_line (&mut line)
   | read.is_err () || read.is_ok_and (\n -> n == 0) = false
   | _                                               =
-    | incoming (&line) is Incoming::Said s           = said s
-    | incoming (&line) is Incoming::Call id name args =
-      fiber    = fibers.fork ((answering (srv.clone ()) id name args).map (\s -> said s))
+    got = incoming (&line)
+    | got is Incoming::Said s                 = said s
+    | got is Incoming::Hello s caps           =
+      greeted srv (&caps)
+      said s
+    | got is Incoming::Reply msg              = answered prompt msg
+    | got is Incoming::Call id name args meta =
+      fiber    = fibers.fork ((answering (srv.clone ()) id name args meta).map (\s -> said s))
       mut held = pending.lock ().unwrap_or_else PoisonError::into_inner
       held.retain (\f -> !(f.is_done ()))
       held.push fiber
-    | _                                               = ()
+    | _                                       = ()
     true
 
-step : Server -> Arc Runtime -> Pending -> Effect bool Never
-step srv fibers pending = sync (move \-> heard (&srv) (&fibers) (&pending))
+step : Server -> Arc Runtime -> Pending -> Arc LivePrompt -> Effect bool Never
+step srv fibers pending prompt = sync (move \-> heard (&srv) (&fibers) (&pending) (&prompt))
 
--- The server on `ports` until stdin ends. Then every job still running is
--- sent SIGTERM, which ends the calls waiting on them, and every call still
--- being answered is answered before the server exits. Meanwhile the patrol
--- keeps raw files under their cap; at the end the raw files of jobs whose
--- report nobody read are deleted.
-pub serve : Ports -> String -> ExitCode
-serve ports cwd =
+-- The server on `ports` until stdin ends. Then every question to the user
+-- ends, every job still running is sent SIGTERM, which ends the calls waiting
+-- on them, and every call still being answered is answered before the server
+-- exits. Meanwhile the patrol keeps raw files under their cap; at the end the
+-- raw files of jobs whose report nobody read are deleted. `prompt` is the one
+-- in `ports`, for the loop to hand it the client's responses.
+pub serve : Ports -> Arc LivePrompt -> String -> ExitCode
+serve ports prompt cwd =
   Ok rt = runtime () else return ExitCode::from 1
   fibers  = Arc::new (Runtime::from_executor (Arc::new (id_effect::TokioExecutor::new (rt.handle ().clone ()))))
   srv     = server_of ports cwd
@@ -215,8 +312,10 @@ serve ports cwd =
   loop_srv = srv.clone ()
   loop_rt  = Arc::clone (&fibers)
   loop_pen = Arc::clone (&pending)
-  _served  = fibers.block_on (Effect::repeat (move \-> step (loop_srv.clone ()) (Arc::clone (&loop_rt)) (Arc::clone (&loop_pen))) ((Schedule::forever ()).while_input (\more -> *more)))
+  loop_ask = Arc::clone (&prompt)
+  _served  = fibers.block_on (Effect::repeat (move \-> step (loop_srv.clone ()) (Arc::clone (&loop_rt)) (Arc::clone (&loop_pen)) (Arc::clone (&loop_ask))) ((Schedule::forever ()).while_input (\more -> *more)))
   patrol_fiber.interrupt_now ()
+  hang_up (&prompt)
   _stopped = fibers.block_on (stop_all (srv.clone ()))
   calls    = std::mem::take (&mut *(pending.lock ().unwrap_or_else PoisonError::into_inner))
   _joined  = fibers.block_on ((Stream::from_iterable calls).run_for_each (\f -> f.join ()))
@@ -236,7 +335,8 @@ mcp =
   cage    = caged ()
   cwd     = ((std::env::current_dir ()).map (\d -> d.to_string_lossy ().into_owned ())).unwrap_or (.to_string "/")
   project = (((std::env::var "CLAUDE_PROJECT_DIR").ok ()).filter (\p -> !(p.is_empty ()))).unwrap_or (cwd.clone ())
-  serve (live_ports "vctx" (&project) cage) cwd
+  prompt  = Arc::new (live_prompt ())
+  serve (live_ports "vctx" (&project) cage (Arc::clone (&prompt))) prompt cwd
 
 rust """
   fn runtime() -> std::io::Result<tokio::runtime::Runtime> {
@@ -246,6 +346,29 @@ rust """
           .build()
   }
 
+  /// The hook's side of modes_dir: `mode` for call `id` in a 0600 file of a 0700 directory.
+  /// Files older than an hour (calls another hook refused, so the server never took them)
+  /// go first. False when nothing could be written.
+  pub fn record_mode(dir: &Path, id: &str, mode: &str) -> bool {
+      use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+      if std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir).is_err() {
+          return false;
+      }
+      for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+          let age = entry.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok());
+          if age.is_some_and(|a| a.as_secs() > 3600) {
+              let _ = std::fs::remove_file(entry.path());
+          }
+      }
+      std::fs::OpenOptions::new()
+          .write(true)
+          .create(true)
+          .truncate(true)
+          .mode(0o600)
+          .open(dir.join(id))
+          .and_then(|mut f| f.write_all(mode.as_bytes()))
+          .is_ok()
+  }
   /// The vctx hook's word on `command`. Not there, failing, or unreadable: refused.
   fn guarded(program: &str, command: &str, cwd: &str) -> Judged {
       let child = std::process::Command::new(program)
@@ -592,7 +715,7 @@ test "the live clock moves, and the live ports are put together"
     origin = Instant::now (),
   }
   assert! \-> done_with (clock.now ()) < 60000
-  _ports = live_ports "vctx" "/" None
+  _ports = live_ports "vctx" "/" None (Arc::new (live_prompt ()))
 
 test "the live rules: the project's settings, unreadable files, Claude Code's command line"
   dir = scratch "rules"
@@ -602,7 +725,7 @@ test "the live rules: the project's settings, unreadable files, Claude Code's co
   rules = LiveRules {
     project = dir.to_string_lossy ().into_owned (),
   }
-  p = done_with (rules.load ())
+  p = done_with (rules.load (Some (.to_string "toolu_none")))
   assert! \-> p.deny.iter ().any (\r -> r.text == "Bash(zz-vrun-test *)")
   assert! \-> (p.broken.clone ()).is_some_and (\b -> b.contains "settings.local.json could not be read")
   assert_eq! \-> read_settings (&(dir.join "nothing.json").to_string_lossy ().into_owned ()) \-> None
@@ -614,8 +737,59 @@ test "the live rules: the project's settings, unreadable files, Claude Code's co
 test "the patrol runs on a runtime until it is interrupted"
   rt     = runtime ().expect "a runtime"
   fibers = Runtime::from_executor (Arc::new (id_effect::TokioExecutor::new (rt.handle ().clone ())))
-  f      = fibers.fork (patrol (server_of (live_ports "vctx" "/" None) (.to_string "/")))
+  f      = fibers.fork (patrol (server_of (live_ports "vctx" "/" None (Arc::new (live_prompt ()))) (.to_string "/")))
   std::thread::sleep (Duration::from_millis 20)
   assert! \-> !(f.is_done ())
   f.interrupt_now ()
+  rt.shutdown_background ()
+
+test "the mode the hook leaves: a private file, taken once, plain ids only, old ones swept"
+  dir   = scratch "modes"
+  modes = dir.join "vrun/modes"
+  assert! \-> record_mode (&modes) "toolu_1" "bypassPermissions"
+  meta = (std::fs::metadata (modes.join "toolu_1")).expect "a file"
+  assert_eq! \-> (std::os::unix::fs::PermissionsExt::mode (&meta.permissions ())) % 512 \-> 384
+  assert_eq! \-> recorded_mode (Some (modes.clone ())) (Some (.to_string "toolu_1")) \-> Some Mode::Bypass
+  assert_eq! \-> recorded_mode (Some (modes.clone ())) (Some (.to_string "toolu_1")) \-> None
+  assert_eq! \-> recorded_mode (Some (dir.clone ())) (Some (.to_string "../modes")) \-> None
+  assert_eq! \-> recorded_mode None (Some (.to_string "toolu_1")) \-> None
+  assert_eq! \-> recorded_mode (Some (modes.clone ())) None \-> None
+  old = modes.join "toolu_old"
+  (std::fs::write (&old) "plan").expect "written"
+  file = (((std::fs::File::options ()).write true).open (&old)).expect "opened"
+  (file.set_modified (std::time::SystemTime::now () - Duration::from_secs 7200)).expect "aged"
+  assert! \-> record_mode (&modes) "toolu_2" "plan"
+  assert! \-> !(old.exists ())
+  assert! \-> !(record_mode (Path::new "/proc/self/nope") "a" "plan")
+  _here = modes_dir ()
+  (std::fs::remove_dir_all (&dir)).ok ()
+
+@cfg test
+posed_count : &LivePrompt -> usize
+posed_count prompt =
+  mut tries = 0
+  loop
+    n = (prompt.waiting.lock ().unwrap_or_else PoisonError::into_inner).len ()
+    | n > 0 || tries > 1000 =
+      break
+    std::thread::sleep (Duration::from_millis 5)
+    tries += 1
+  (prompt.waiting.lock ().unwrap_or_else PoisonError::into_inner).len ()
+
+test "the live prompt: a question out, its answer back; the rest end when stdin does"
+  rt     = runtime ().expect "a runtime"
+  fibers = Runtime::from_executor (Arc::new (id_effect::TokioExecutor::new (rt.handle ().clone ())))
+  prompt = live_prompt ()
+  first  = fibers.fork (prompt.ask (serde_json::json!({"message": "m"})))
+  assert_eq! \-> posed_count (&prompt) \-> 1
+  answered (&prompt) (serde_json::json!({"id": "vrun-ask-9", "result": {}}))
+  answered (&prompt) (serde_json::json!({"id": "vrun-ask-1", "result": {"action": "decline"}}))
+  got = fibers.block_on (first.join ())
+  assert! \-> matches!(got, id_effect::Exit::Success(ref v) if v["result"]["action"] == "decline") \-> "{got:?}"
+  second = fibers.fork (prompt.ask (serde_json::json!({"message": "n"})))
+  assert_eq! \-> posed_count (&prompt) \-> 1
+  hang_up (&prompt)
+  gone = fibers.block_on (second.join ())
+  assert! \-> matches!(gone, id_effect::Exit::Success(ref v) if v["error"]["message"] == "the client went away") \-> "{gone:?}"
+  assert_eq! \-> settled (&prompt.waiting) "x" None \-> serde_json::json!({"error": {"message": "no answer in 600 s"}})
   rt.shutdown_background ()

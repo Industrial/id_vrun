@@ -27,6 +27,27 @@ import serde_json::{Map, Value}
 
 import crate::command::{Role, Simple, role, split}
 import crate::noise::name_of
+import crate::perms::mode_named
+
+-- `vrun mcp`'s run tool, as Claude Code names it.
+pub const RUN_TOOL : &str = "mcp__vrun__run"
+
+-- A tool-use id fit to be a file name: letters, digits, `_` and `-`.
+pub plain_id : &str -> bool
+plain_id id = !(id.is_empty ()) && id.len () <= 128 && id.chars ().all (\c -> c.is_ascii_alphanumeric () || c == '_' || c == '-')
+
+-- For a PreToolUse payload of `mcp__vrun__run`: the call's tool-use id and the
+-- session's permission mode, which `vrun mcp` cannot see by itself (host.vlt,
+-- modes_dir). None for any other tool, an id that is not plain, a mode it does
+-- not know.
+pub mode_record : &str -> Option (String, String)
+mode_record payload =
+  v    = ((serde_json::from_str payload).ok ())? : Value
+  tool = ((v.get "tool_name").and_then (\t -> t.as_str ()))?
+  id   = ((v.get "tool_use_id").and_then (\t -> t.as_str ()))?
+  mode = ((v.get "permission_mode").and_then (\t -> t.as_str ()))?
+  | tool != RUN_TOOL || !(plain_id id) || (mode_named mode).is_none () = None
+  | _                                                                 = Some ((id.to_string (), mode.to_string ()))
 
 -- The command to run instead, or None to leave it alone.
 pub rewritten : &str -> Option String
@@ -124,3 +145,19 @@ test "fails open: no answer to anything it cannot read"
   assert_eq! \-> answer "" \-> None
   assert_eq! \-> answer "not json" \-> None
   assert_eq! \-> answer "[]" \-> None
+
+test "the mode of a vrun run call is recorded; nothing else is"
+  run = "{{\"tool_name\":\"mcp__vrun__run\",\"tool_use_id\":\"toolu_01AB-c\",\"permission_mode\":\"acceptEdits\",\"tool_input\":{{\"command\":\"ls\"}}}}"
+  assert_eq! \-> mode_record run \-> Some ((.to_string "toolu_01AB-c", .to_string "acceptEdits"))
+  assert_eq! \-> answer run \-> None
+  mut it = [
+    "{{\"tool_name\":\"Bash\",\"tool_use_id\":\"t\",\"permission_mode\":\"plan\"}}",
+    "{{\"tool_name\":\"mcp__vrun__run\",\"tool_use_id\":\"../x\",\"permission_mode\":\"plan\"}}",
+    "{{\"tool_name\":\"mcp__vrun__run\",\"tool_use_id\":\"t\",\"permission_mode\":\"yolo\"}}",
+    "{{\"tool_name\":\"mcp__vrun__run\",\"permission_mode\":\"plan\"}}",
+    "nope",
+  ].iter ()
+  loop
+    Some p = it.next () else break
+    assert_eq! \-> mode_record p \-> None \-> "{p}"
+  assert! \-> !(plain_id "") && !(plain_id (&"a".repeat 129)) && plain_id "toolu_1"

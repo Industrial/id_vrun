@@ -374,3 +374,74 @@ test "vrun mcp: the project's Bash permission rules deny, ask, and decide by the
   (std::fs::remove_dir_all $ &bin).ok ()
   (std::fs::remove_dir_all $ &project).ok ()
   gone "perms"
+
+send : &mut std::process::ChildStdin -> &str -> ()
+send input line =
+  text = format! \-> "{line}\n"
+  (std::io::Write::write_all input (text.as_bytes ())).expect "written"
+  ()
+
+heard : &mut std::io::Lines (std::io::BufReader std::process::ChildStdout) -> serde_json::Value
+heard lines = (serde_json::from_str (&((lines.next ()).expect "a line").expect "read")).expect "json"
+
+test "vrun mcp asks the user through elicitation, and takes the mode the hook left"
+  bin     = stand_ins "elicit"
+  project = (std::env::temp_dir ()).join (format! \-> "vrun-cli-project-elicit-{std::process::id ()}")
+  run_dir = project.join "run"
+  (std::fs::create_dir_all $ project.join ".claude").expect "a project"
+  (std::fs::write (project.join ".claude/settings.json") "{{\"permissions\":{{\"ask\":[\"Bash(rm *)\"]}}}}").expect "written"
+  vrun_dir = (std::path::Path::new VRUN).parent ().expect "a directory"
+  rest     = (std::env::var "PATH").unwrap_or_default ()
+  path     = format! \-> "{bin.display ()}:{vrun_dir.display ()}:{rest}"
+  mut h = command "elicit" VRUN
+  h.env "XDG_RUNTIME_DIR" (&run_dir)
+  h.args (&["hook", "pre-tool-use"])
+  h.stdin (Stdio::piped ())
+  h.stdout (Stdio::piped ())
+  mut hook = h.spawn ().expect "the hook runs"
+  mut hook_in = hook.stdin.take ().expect "stdin"
+  send (&mut hook_in) "{{\"tool_name\":\"mcp__vrun__run\",\"tool_use_id\":\"toolu_e1\",\"permission_mode\":\"bypassPermissions\",\"tool_input\":{{\"command\":\"sleep 0\"}}}}"
+  drop hook_in
+  said = hook.wait_with_output ().expect "the hook ends"
+  assert_eq! \-> (said.status.code (), out $ &said) \-> (Some 0, String::new ())
+  assert! \-> (run_dir.join "vrun/modes/toolu_e1").is_file ()
+  mut c = command "elicit" VRUN
+  c.env "PATH" path
+  c.env "VRUN_PERMISSION_MODE" "default"
+  c.env "CLAUDE_PROJECT_DIR" (&project)
+  c.env "XDG_RUNTIME_DIR" (&run_dir)
+  c.arg "mcp"
+  c.stdin (Stdio::piped ())
+  c.stdout (Stdio::piped ())
+  mut child = c.spawn ().expect "vrun mcp runs"
+  mut input = child.stdin.take ().expect "stdin"
+  mut lines = std::io::BufRead::lines (std::io::BufReader::new (child.stdout.take ().expect "stdout"))
+  send (&mut input) "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{{\"capabilities\":{{\"elicitation\":{{}}}}}}}}"
+  assert_eq! \-> (heard (&mut lines))["id"] \-> 1
+  send (&mut input) "{{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{{\"name\":\"run\",\"arguments\":{{\"command\":\"sleep 0\"}},\"_meta\":{{\"claudecode/toolUseId\":\"toolu_e1\"}}}}}}"
+  two = heard (&mut lines)
+  assert_eq! \-> (two["id"].clone (), two["result"]["isError"].clone ()) \-> (serde_json::Value::from 2, serde_json::Value::Bool false) \-> "{two}"
+  assert! \-> !((run_dir.join "vrun/modes/toolu_e1").exists ())
+  send (&mut input) (&call_line 3 "{{\"command\":\"rm -rf zz-vrun-none\"}}")
+  ask = heard (&mut lines)
+  assert_eq! \-> ask["method"] \-> "elicitation/create"
+  assert! \-> (ask["params"]["message"].as_str ().unwrap_or_default ()).contains "`rm -rf zz-vrun-none` needs the user's approval" \-> "{ask}"
+  ask_id = ask["id"].clone ()
+  send (&mut input) (&format! \-> "{{\"jsonrpc\":\"2.0\",\"id\":{ask_id},\"result\":{{\"action\":\"accept\",\"content\":{{\"decision\":\"allow\"}}}}}}")
+  three = heard (&mut lines)
+  assert_eq! \-> (three["id"].clone (), three["result"]["isError"].clone ()) \-> (serde_json::Value::from 3, serde_json::Value::Bool false) \-> "{three}"
+  send (&mut input) (&call_line 4 "{{\"command\":\"rm zz-vrun-none\"}}")
+  again = heard (&mut lines)
+  again_id = again["id"].clone ()
+  send (&mut input) (&format! \-> "{{\"jsonrpc\":\"2.0\",\"id\":{again_id},\"result\":{{\"action\":\"decline\"}}}}")
+  four = heard (&mut lines)
+  assert! \-> (four["result"]["content"][0]["text"].as_str ().unwrap_or_default ()).ends_with "Not run: the user declined it." \-> "{four}"
+  send (&mut input) (&call_line 5 "{{\"command\":\"rm zz-vrun-none\"}}")
+  _left = heard (&mut lines)
+  drop input
+  five = heard (&mut lines)
+  assert! \-> (five["result"]["content"][0]["text"].as_str ().unwrap_or_default ()).ends_with "Not run: the prompt failed: the client went away." \-> "{five}"
+  assert! \-> (child.wait ().expect "vrun mcp ends").success ()
+  (std::fs::remove_dir_all $ &bin).ok ()
+  (std::fs::remove_dir_all $ &project).ok ()
+  gone "elicit"

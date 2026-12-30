@@ -33,12 +33,20 @@ run argv =
   | _           = crate::live::run ((kind_of (&words)).unwrap_or Kind::Text) program args
 
 -- Fails open: whatever goes wrong, exit 0 with nothing said, and the call runs
--- as it was.
+-- as it was. For `mcp__vrun__run` it says nothing either: it leaves the
+-- session's permission mode for the server (host.vlt, modes_dir).
 hook : ExitCode
 hook =
-  | on_path "vrun" && std::io::read_to_string (std::io::stdin ()) is Ok text =
-    | crate::hook::answer (&text) is Some said && !(disabled ()) = println! \-> "{said}"
+  | std::io::read_to_string (std::io::stdin ()) is Ok text =
+    | crate::hook::mode_record (&text) is Some (id, mode)                          = recorded id mode
+    | on_path "vrun" && crate::hook::answer (&text) is Some said && !(disabled ()) = println! \-> "{said}"
   ExitCode::SUCCESS
+
+recorded : String -> String -> ()
+recorded id mode =
+  | crate::host::modes_dir () is Some dir =
+    _written = crate::host::record_mode (&dir) (&id) (&mode)
+  ()
 
 -- The rewritten command calls `vrun` by name. If the shell will not find it, the
 -- rewrite would lose the output.

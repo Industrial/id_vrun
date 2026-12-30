@@ -12,29 +12,39 @@
 -- is a `Schedule` over one look at the job, each look pausing on the Clock.
 
 import std::sync::{Arc, Mutex, MutexGuard, PoisonError}
+import std::sync::atomic::{AtomicBool, Ordering}
 
 import serde_json::{Map, Value}
 
 import id_effect::{Effect, Never, Schedule, Stream, succeed}
 
 import crate::jobs::{Answer, Ask, GRACE, Job, Jobs, MAX_TIMEOUT, DEFAULT_TIMEOUT, asked, ended_at, err_answer, failed, found, kind_for, listing, numbered, ok_answer, pause, report, reported, running, running_line, scoped, so_far, stopped_for, tail_of}
-import crate::perms::{Policy, decide, refusal, stopped}
+import crate::perms::{NO_PROMPT, Policy, Verdict, can_elicit, consent, decide, elicitation, stopped}
 import crate::ports::{Ended, Judged, Launch, Ports, Spawned}
 import crate::spill::FILE_BYTES
 
--- What one server holds: the capabilities, its working directory, its jobs.
+-- What one server holds: the capabilities, its working directory, its jobs,
+-- and whether the client can be asked things (MCP elicitation in form mode).
 @derive Clone
 pub data Server
-  pub ports Ports
-  pub cwd   String
-  pub jobs  (Arc (Mutex Jobs))
+  pub ports  Ports
+  pub cwd    String
+  pub jobs   (Arc (Mutex Jobs))
+  pub elicit (Arc AtomicBool)
 
 pub server_of : Ports -> String -> Server
 server_of ports cwd = Server {
   ports,
   cwd,
   jobs = Arc::new (Mutex::new (Jobs::default ())),
+  elicit = Arc::new (AtomicBool::new false),
 }
+
+-- The client's capabilities, from `initialize` or a request's `_meta`.
+pub greeted : &Server -> &Value -> ()
+greeted srv caps =
+  srv.elicit.store (can_elicit caps) Ordering::SeqCst
+  ()
 
 lock : &Server -> MutexGuard '_ Jobs
 lock srv = srv.jobs.lock ().unwrap_or_else PoisonError::into_inner
@@ -45,25 +55,52 @@ job_in srv id = found (&(lock srv)) id
 -- Judge the command, then start it: the job's number, or why not. The
 -- session's deny and ask rules see the command as asked; the credential guard
 -- judges it next; then the whole set of rules judges what will run (the
--- guard's rewrite, if any), as Claude Code judges a hook's updatedInput.
+-- guard's rewrite, if any), as Claude Code judges a hook's updatedInput. An
+-- ask from either goes to the user once, after the guard: its refusals are
+-- final and never put to the user.
 begin : Server -> Ask -> Effect (Result u32 Answer) Never
 begin srv ask =
   rules = Arc::clone (&srv.ports.rules)
-  (rules.load ()).flat_map (move \policy -> permitted srv ask policy)
+  (rules.load (ask.tool_use.clone ())).flat_map (move \policy -> permitted srv ask policy)
 
 permitted : Server -> Ask -> Policy -> Effect (Result u32 Answer) Never
 permitted srv ask policy =
-  | refusal (&(stopped (&policy) (&ask.command))) is Some why = succeed (Err (err_answer "refused: {why}"))
-  | _                                                         =
+  first = stopped (&policy) (&ask.command)
+  | first is Verdict::Denied why = succeed (Err (err_answer "refused: {why}"))
+  | _                            =
     guard = Arc::clone (&srv.ports.guard)
-    (guard.judge (ask.command.clone ()) (ask.cwd.clone ())).flat_map (move \j -> launched srv ask policy j)
+    (guard.judge (ask.command.clone ()) (ask.cwd.clone ())).flat_map (move \j -> launched srv ask policy first j)
 
-launched : Server -> Ask -> Policy -> Judged -> Effect (Result u32 Answer) Never
-launched srv ask policy judged =
+launched : Server -> Ask -> Policy -> Verdict -> Judged -> Effect (Result u32 Answer) Never
+launched srv ask policy first judged =
   | judged is Judged::Refused why     = succeed (Err (err_answer "refused: {why}"))
   | judged is Judged::Allowed command =
-    | refusal (&(decide (&policy) (&command))) is Some why = succeed (Err (err_answer "refused: {why}"))
-    | _                                                    = spawning srv ask (command.clone ())
+    verdict = decide (&policy) (&command)
+    | verdict is Verdict::Denied why               = succeed (Err (err_answer "refused: {why}"))
+    | asked_of (&first) (&verdict) is Some why     = consented srv ask (command.clone ()) why
+    | _                                            = spawning srv ask (command.clone ())
+
+-- The first ask of the two verdicts, if either asks.
+asked_of : &Verdict -> &Verdict -> Option String
+asked_of first last =
+  | first is Verdict::Asked why = Some why.clone ()
+  | last is Verdict::Asked why  = Some why.clone ()
+  | _                           = None
+
+-- An ask: the user decides, through MCP elicitation, when the client can be
+-- asked; else it is refused with what to do.
+consented : Server -> Ask -> String -> String -> Effect (Result u32 Answer) Never
+consented srv ask command why =
+  | !(srv.elicit.load Ordering::SeqCst) = succeed (Err (err_answer "refused: {why} {NO_PROMPT}"))
+  | _                                   =
+    prompt = Arc::clone (&srv.ports.prompt)
+    params = elicitation (&ask.command) (&command) (&why) (&ask.cwd)
+    (prompt.ask params).flat_map (move \reply -> agreed srv ask command why reply)
+
+agreed : Server -> Ask -> String -> String -> Value -> Effect (Result u32 Answer) Never
+agreed srv ask command why reply =
+  | consent (&reply) is Err no = succeed (Err (err_answer "refused: {why} Not run: {no}."))
+  | _                          = spawning srv ask command
 
 spawning : Server -> Ask -> String -> Effect (Result u32 Answer) Never
 spawning srv ask command =
@@ -233,9 +270,13 @@ id_arg args = ((args.get "id").and_then (\v -> v.as_u64 ())).and_then (\n -> (u3
 secs_arg : &Value -> u64
 secs_arg args = (((args.get "timeout_s").and_then (\v -> v.as_u64 ())).unwrap_or DEFAULT_TIMEOUT).clamp 1 MAX_TIMEOUT
 
-run_tool : Server -> Value -> Effect Answer Never
-run_tool srv args =
-  parsed = asked (&args) (&srv.cwd)
+-- Claude Code's id of a tool call, in the request's `_meta`.
+pub tool_use_of : &Value -> Option String
+tool_use_of meta = (meta["claudecode/toolUseId"].as_str ()).map (\s -> s.to_string ())
+
+run_tool : Server -> Value -> Value -> Effect Answer Never
+run_tool srv args meta =
+  parsed = asked (&args) (&srv.cwd) (tool_use_of (&meta))
   | parsed is Err why = succeed (err_answer why)
   | parsed is Ok ask  =
     background = ask.background
@@ -297,9 +338,12 @@ jobs_tool srv =
   (srv.ports.clock.now ()).map (move \now -> ok_answer (listing (&(lock (&later))) now))
 
 -- One tool call.
-pub call : Server -> String -> Value -> Effect Answer Never
-call srv name args =
-  | name == "run"    = run_tool srv args
+pub call : Server -> String -> Value -> Value -> Effect Answer Never
+call srv name args meta =
+  caps = &meta["io.modelcontextprotocol/clientCapabilities"]
+  | caps.is_object () = greeted (&srv) caps
+
+  | name == "run"    = run_tool srv args meta
   | name == "jobs"   = jobs_tool srv
   | name == "wait"   = wait_tool srv args
   | name == "output" = output_tool srv args
@@ -312,7 +356,7 @@ pub const PROTOCOL : &str = "2025-06-18"
 
 pub const MAX_MESSAGE_BYTES : usize = 4194304
 
-pub const INSTRUCTIONS : &str = "vrun runs shell commands (bash -c) for an agent. `run` answers the output with the noise left out (progress, passes, repeats; every error, warning and summary kept), and the raw output's path whenever something was left out. A command that exits 0 gets no status line; any other gets `exit N` and its duration. Every command is first judged by this session's Bash permission rules and the vctx credential guard (a denial is final; an `ask` refusal means: get the user's approval first), then runs in its own systemd scope capped at memory_max (default 8G, no swap), so it cannot take the host down. background: true returns a job number at once; `wait`, `output`, `kill` and `jobs` handle it. Do not pipe into tail, head or grep to trim output: vrun already does, and the raw file has the rest."
+pub const INSTRUCTIONS : &str = "vrun runs shell commands (bash -c) for an agent. `run` answers the output with the noise left out (progress, passes, repeats; every error, warning and summary kept), and the raw output's path whenever something was left out. A command that exits 0 gets no status line; any other gets `exit N` and its duration. Every command is first judged by this session's Bash permission rules and the vctx credential guard (a denial is final; an ask prompts the user, and is refused where nobody can be prompted), then runs in its own systemd scope capped at memory_max (default 8G, no swap), so it cannot take the host down. background: true returns a job number at once; `wait`, `output`, `kill` and `jobs` handle it. Do not pipe into tail, head or grep to trim output: vrun already does, and the raw file has the rest."
 
 pair : &str -> Value -> (String, Value)
 pair k v = (k.to_string (), v)
@@ -322,6 +366,10 @@ object_of pairs = Value::Object ((pairs.into_iter ()).collect () : Map String Va
 
 reply : Value -> Value -> String
 reply id result = (object_of ([pair "jsonrpc" (Value::from "2.0"), pair "id" id, pair "result" result].to_vec ())).to_string ()
+
+-- A request of ours to the client: the user is asked, as `id`.
+pub elicit_request : &str -> Value -> String
+elicit_request id params = (object_of ([pair "jsonrpc" (Value::from "2.0"), pair "id" (Value::from id), pair "method" (Value::from "elicitation/create"), pair "params" params].to_vec ())).to_string ()
 
 failure : Value -> i64 -> String -> String
 failure id code message =
@@ -361,12 +409,16 @@ content a =
   text = object_of ([pair "type" (Value::from "text"), pair "text" (Value::from a.text)].to_vec ())
   object_of ([pair "content" (Value::Array ([text].to_vec ())), pair "isError" (Value::Bool a.error)].to_vec ())
 
--- An incoming line: nothing to say, an answer ready now, or a tool call.
+-- An incoming line: nothing to say, an answer ready now, the answer to
+-- `initialize` with the client's capabilities, a tool call (id, name,
+-- arguments, `_meta`), or the client's response to a request of ours.
 @derive Debug Clone PartialEq
 pub data Incoming
   = Quiet
   | Said String
-  | Call Value String Value
+  | Hello String Value
+  | Call Value String Value Value
+  | Reply Value
 
 pub incoming : &str -> Incoming
 incoming line =
@@ -377,29 +429,32 @@ incoming line =
     parsed = serde_json::from_str text : Result Value serde_json::Error
     | parsed is Err e  = Incoming::Said (failure Value::Null (-32700) "parse error: {e}")
     | parsed is Ok msg =
-      method = (((msg.get "method").and_then (\m -> m.as_str ())).unwrap_or "").to_string ()
-      null   = Value::Null
-      params = (msg.get "params").unwrap_or (&null)
+      method   = (((msg.get "method").and_then (\m -> m.as_str ())).unwrap_or "").to_string ()
+      null     = Value::Null
+      params   = (msg.get "params").unwrap_or (&null)
+      response = method.is_empty () && ((msg.get "result").is_some () || (msg.get "error").is_some ())
+      | response                = Incoming::Reply (msg.clone ())
       | msg.get "id" is None    = Incoming::Quiet
-      | msg.get "id" is Some id = answer_to (id.clone ()) (&method) params
+      | _                       = answer_to (msg["id"].clone ()) (&method) params
 
 answer_to : Value -> &str -> &Value -> Incoming
 answer_to id method params =
   name  = (params.get "name").and_then (\v -> v.as_str ())
   empty = Value::Object (Map::new ())
   args  = ((params.get "arguments").unwrap_or (&empty)).clone ()
+  meta  = ((params.get "_meta").unwrap_or (&empty)).clone ()
   | method.is_empty ()     = Incoming::Quiet
-  | method == "initialize" = Incoming::Said (reply id (initialized params))
+  | method == "initialize" = Incoming::Hello (reply id (initialized params)) (params["capabilities"].clone ())
   | method == "ping"       = Incoming::Said (reply id (Value::Object (Map::new ())))
   | method == "tools/list" = Incoming::Said (reply id (object_of ([pair "tools" (Value::Array (definitions ()))].to_vec ())))
   | method == "tools/call" =
-    | name is Some n = Incoming::Call id (n.to_string ()) args
+    | name is Some n = Incoming::Call id (n.to_string ()) args meta
     | _              = Incoming::Said (failure id (-32602) (.to_string "tools/call needs a name"))
   | _                      = Incoming::Said (failure id (-32601) "method not found: {method}")
 
 -- The line to send back for a tool call.
-pub answering : Server -> Value -> String -> Value -> Effect String Never
-answering srv id name args = (call srv name args).map (move \a -> reply id (content a))
+pub answering : Server -> Value -> String -> Value -> Value -> Effect String Never
+answering srv id name args meta = (call srv name args meta).map (move \a -> reply id (content a))
 
 -- In-memory capabilities: a guard with fixed answers, processes that are a
 -- script of (output, exit, milliseconds) per command, and a clock that moves
@@ -409,7 +464,7 @@ answering srv id name args = (call srv name args).map (move \a -> reply id (cont
 import std::collections::HashMap
 
 @cfg test
-import std::sync::atomic::{AtomicU64, Ordering}
+import std::sync::atomic::AtomicU64
 
 @cfg test
 import id_effect::{Exit, run_test, sync}
@@ -418,7 +473,7 @@ import id_effect::{Exit, run_test, sync}
 import crate::perms::{Mode, open_policy}
 
 @cfg test
-import crate::ports::{Clock, Guard, Procs, Rules}
+import crate::ports::{Clock, Guard, Procs, Prompt, Rules}
 
 @cfg test
 data FakeGuard = FakeGuard
@@ -542,15 +597,31 @@ instance Procs FakeProcs
     (it.forgot.lock ().unwrap_or_else PoisonError::into_inner).push "trim {log}"
     succeed (())
 
--- Rules that are a fixed policy.
+-- Rules that are a fixed policy; the tool-use ids they were loaded for.
 @cfg test
 data FakeRules
   policy Policy
+  seen   (Arc (Mutex (Vec (Option String))))
 
 @cfg test
 instance Rules FakeRules
-  load : &Self -> Effect Policy Never
-  load it = succeed (it.policy.clone ())
+  load : &Self -> Option String -> Effect Policy Never
+  load it tool_use =
+    (it.seen.lock ().unwrap_or_else PoisonError::into_inner).push tool_use
+    succeed (it.policy.clone ())
+
+-- A user who always answers `reply`; the params of every question.
+@cfg test
+data FakePrompt
+  reply (Arc (Mutex Value))
+  asked (Arc (Mutex (Vec Value)))
+
+@cfg test
+instance Prompt FakePrompt
+  ask : &Self -> Value -> Effect Value Never
+  ask it params =
+    (it.asked.lock ().unwrap_or_else PoisonError::into_inner).push params
+    succeed ((it.reply.lock ().unwrap_or_else PoisonError::into_inner).clone ())
 
 @cfg test
 data World
@@ -559,6 +630,9 @@ data World
   forgot  (Arc (Mutex (Vec String)))
   procs   (Arc (Mutex (HashMap u32 Proc)))
   ms      (Arc AtomicU64)
+  seen    (Arc (Mutex (Vec (Option String))))
+  reply   (Arc (Mutex Value))
+  asked   (Arc (Mutex (Vec Value)))
 
 @cfg test
 script : &str -> i32 -> u64 -> bool -> Script
@@ -580,6 +654,9 @@ world_with scripts policy =
   procs   = Arc::new (Mutex::new (HashMap::new ()))
   signals = Arc::new (Mutex::new (Vec::new ()))
   forgot  = Arc::new (Mutex::new (Vec::new ()))
+  seen    = Arc::new (Mutex::new (Vec::new ()))
+  reply   = Arc::new (Mutex::new Value::Null)
+  asked   = Arc::new (Mutex::new (Vec::new ()))
   fake = FakeProcs {
     scripts = (scripts.into_iter ().map (\cs -> (cs.0.to_string (), cs.1))).collect (),
     procs = Arc::clone (&procs),
@@ -595,6 +672,11 @@ world_with scripts policy =
     }),
     rules = Arc::new (FakeRules {
       policy,
+      seen = Arc::clone (&seen),
+    }),
+    prompt = Arc::new (FakePrompt {
+      reply = Arc::clone (&reply),
+      asked = Arc::clone (&asked),
     }),
   }
   World {
@@ -603,6 +685,9 @@ world_with scripts policy =
     forgot,
     procs,
     ms,
+    seen,
+    reply,
+    asked,
   }
 
 @cfg test
@@ -613,7 +698,7 @@ ran eff =
 
 @cfg test
 tool : &World -> &str -> Value -> Answer
-tool w name args = ran (call (w.srv.clone ()) (name.to_string ()) args)
+tool w name args = ran (call (w.srv.clone ()) (name.to_string ()) args (Value::Object (Map::new ())))
 
 @cfg test
 passes : String
@@ -739,6 +824,61 @@ test "run: in bypassPermissions only deny and ask rules stop a command"
   assert! \-> (tool (&w) "run" (serde_json::json!({"command": "git push"}))).text.contains "needs the user's approval"
   assert! \-> (tool (&w) "run" (serde_json::json!({"command": "echo $(curl x)"}))).text.starts_with "refused: denied by Bash(curl *)"
 
+@cfg test
+call_with : &World -> Value -> Value -> Answer
+call_with w args meta = ran (call (w.srv.clone ()) (.to_string "run") args meta)
+
+@cfg test
+asked_count : &World -> usize
+asked_count w = (w.asked.lock ().unwrap_or_else PoisonError::into_inner).len ()
+
+@cfg test
+answers : &World -> Value -> ()
+answers w reply =
+  (w.reply.lock ().unwrap_or_else PoisonError::into_inner).clone_from (&reply)
+  ()
+
+test "run: an ask goes to the user when the client can elicit, once, after the guard"
+  p = rules_of (&["Bash(cargo *)"]) (&["Bash(rm *)", "Bash(vctx read *)"]) (&["Bash(git push *)"]) Mode::Default
+  w = world_with (Vec::new ()) p
+  greeted (&w.srv) (&serde_json::json!({"elicitation": {"form": {}, "url": {}}}))
+  answers (&w) (serde_json::json!({"result": {"action": "accept", "content": {"decision": "allow"}}}))
+  ok = tool (&w) "run" (serde_json::json!({"command": "rm -rf x", "cwd": "sub"}))
+  assert! \-> !ok.error \-> "{ok.text}"
+  assert_eq! \-> spawned_count (&w) \-> 1
+  first = (w.asked.lock ().unwrap_or_else PoisonError::into_inner)[0].clone ()
+  assert_eq! \-> first["message"] \-> "vrun: `rm -rf x` needs the user's approval (Bash(rm *) in s.json asks).\nRun it in /srv/w/sub?"
+  moved = tool (&w) "run" (serde_json::json!({"command": "cat b"}))
+  assert! \-> !moved.error \-> "{moved.text}"
+  second = (w.asked.lock ().unwrap_or_else PoisonError::into_inner)[1].clone ()
+  assert! \-> second["message"].as_str ().unwrap_or_default ().contains "It runs as `vctx read b`." \-> "{second}"
+  answers (&w) (serde_json::json!({"result": {"action": "accept", "content": {"decision": "deny", "reason": "use trash"}}}))
+  no = tool (&w) "run" (serde_json::json!({"command": "rm -rf y"}))
+  assert_eq! \-> (no.text.as_str (), no.error) \-> ("refused: `rm -rf y` needs the user's approval (Bash(rm *) in s.json asks). Not run: the user denied it: use trash.", true)
+  answers (&w) (serde_json::json!({"result": {"action": "cancel"}}))
+  gone = tool (&w) "run" (serde_json::json!({"command": "make"}))
+  assert! \-> gone.error && gone.text.ends_with "Not run: the prompt was cancelled (nobody can answer one in claude -p)." \-> "{gone.text}"
+  denied = tool (&w) "run" (serde_json::json!({"command": "git push"}))
+  assert! \-> denied.text.starts_with "refused: denied by" \-> "{denied.text}"
+  guarded = tool (&w) "run" (serde_json::json!({"command": "rm FORBIDDEN"}))
+  assert_eq! \-> guarded.text \-> "refused: a credential location"
+  assert_eq! \-> asked_count (&w) \-> 4
+  assert_eq! \-> spawned_count (&w) \-> 2
+
+test "run: without elicitation an ask is refused with what to do; _meta's capabilities count"
+  p = rules_of (&[]) (&["Bash(rm *)"]) (&[]) Mode::Bypass
+  w = world_with (Vec::new ()) p
+  a = tool (&w) "run" (serde_json::json!({"command": "rm x"}))
+  assert_eq! \-> a.text \-> "refused: `rm x` needs the user's approval (Bash(rm *) in s.json asks). This client cannot prompt (no MCP elicitation): ask the user to approve it."
+  answers (&w) (serde_json::json!({"result": {"action": "accept", "content": {"decision": "allow"}}}))
+  meta = serde_json::json!({"io.modelcontextprotocol/clientCapabilities": {"elicitation": {}}, "claudecode/toolUseId": "toolu_9"})
+  b = call_with (&w) (serde_json::json!({"command": "rm x"})) meta
+  assert! \-> !b.error \-> "{b.text}"
+  assert_eq! \-> asked_count (&w) \-> 1
+  seen = (w.seen.lock ().unwrap_or_else PoisonError::into_inner).clone ()
+  assert_eq! \-> seen \-> [None, Some (.to_string "toolu_9")].to_vec ()
+  assert_eq! \-> tool_use_of (&serde_json::json!({})) \-> None
+
 test "the patrol stops a job whose raw file passed the cap, and only that one"
   w = world ([("yes", script "HUGE\n" 0 10000000 false), ("sleep 99", script "z\n" 0 10000000 false)].to_vec ())
   _a = tool (&w) "run" (serde_json::json!({"command": "yes", "background": true}))
@@ -756,10 +896,13 @@ said i =
   | i is Incoming::Said s = (serde_json::from_str (&s)).expect "json"
   | _                     = panic! \-> "no answer"
 
-test "the wire: initialize, ping, tools/list, a call, and bad input"
-  init = said (incoming "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{{\"protocolVersion\":\"2025-03-26\"}}}}")
+test "the wire: initialize, ping, tools/list, a call, a response, and bad input"
+  hello = incoming "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{{\"protocolVersion\":\"2025-03-26\",\"capabilities\":{{\"elicitation\":{{}}}}}}}}"
+  Incoming::Hello text caps = hello else panic! \-> "no hello"
+  init = (serde_json::from_str (&text)).expect "json" : Value
   assert_eq! \-> init["result"]["protocolVersion"] \-> "2025-03-26"
   assert_eq! \-> init["result"]["serverInfo"]["name"] \-> "vrun"
+  assert! \-> can_elicit (&caps)
   pong = said (incoming "{{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}}")
   assert! \-> pong["result"].is_object ()
   list  = said (incoming "{{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/list\"}}")
@@ -767,16 +910,22 @@ test "the wire: initialize, ping, tools/list, a call, and bad input"
   assert_eq! \-> names \-> ["run", "jobs", "wait", "output", "kill"].to_vec ()
   assert_eq! \-> incoming "{{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}}" \-> Incoming::Quiet
   assert_eq! \-> incoming "  " \-> Incoming::Quiet
-  assert_eq! \-> incoming "{{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{{}}}}" \-> Incoming::Quiet
+  assert_eq! \-> incoming "{{\"jsonrpc\":\"2.0\",\"id\":3}}" \-> Incoming::Quiet
+  back = incoming "{{\"jsonrpc\":\"2.0\",\"id\":\"vrun-ask-1\",\"result\":{{\"action\":\"cancel\"}}}}"
+  assert_eq! \-> back \-> Incoming::Reply (serde_json::json!({"jsonrpc": "2.0", "id": "vrun-ask-1", "result": {"action": "cancel"}}))
+  oops = incoming "{{\"jsonrpc\":\"2.0\",\"id\":\"vrun-ask-2\",\"error\":{{\"code\":1}}}}"
+  assert! \-> matches!(oops, Incoming::Reply(_))
+  request = (serde_json::from_str (&elicit_request "vrun-ask-3" (serde_json::json!({"message": "m"})))).expect "json" : Value
+  assert_eq! \-> (request["id"].clone (), request["method"].clone (), request["params"]["message"].clone ()) \-> (Value::from "vrun-ask-3", Value::from "elicitation/create", Value::from "m")
   assert_eq! \-> (said (incoming "{{nope"))["error"]["code"] \-> -32700
   assert_eq! \-> (said (incoming "{{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"resources/list\"}}"))["error"]["code"] \-> -32601
   assert_eq! \-> (said (incoming "{{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{{}}}}"))["error"]["code"] \-> -32602
   big = "x".repeat (MAX_MESSAGE_BYTES + 1)
   assert_eq! \-> (said (incoming (&"x{big}")))["error"]["code"] \-> -32600
-  c = incoming "{{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{{\"name\":\"jobs\"}}}}"
-  assert_eq! \-> c \-> Incoming::Call (Value::from 6) (.to_string "jobs") (Value::Object (Map::new ()))
+  c = incoming "{{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{{\"name\":\"jobs\",\"_meta\":{{\"claudecode/toolUseId\":\"toolu_1\"}}}}}}"
+  assert_eq! \-> c \-> Incoming::Call (Value::from 6) (.to_string "jobs") (Value::Object (Map::new ())) (serde_json::json!({"claudecode/toolUseId": "toolu_1"}))
   w = world (Vec::new ())
-  line = ran (answering (w.srv.clone ()) (Value::from 6) (.to_string "jobs") (Value::Object (Map::new ())))
+  line = ran (answering (w.srv.clone ()) (Value::from 6) (.to_string "jobs") (Value::Object (Map::new ())) (Value::Object (Map::new ())))
   v    = (serde_json::from_str (&line)).expect "json" : Value
   assert_eq! \-> v["result"]["content"][0]["text"] \-> "no jobs\n"
   assert_eq! \-> v["result"]["isError"] \-> false
