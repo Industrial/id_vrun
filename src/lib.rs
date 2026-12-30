@@ -5,6 +5,7 @@
 //! - `src/engine.vlt`: the streaming filter, the cap and the notice (pure).
 //! - `src/command.vlt`: reading a shell command: what runs, which filter (pure).
 //! - `src/hook.vlt`: Claude Code's PreToolUse hook (pure).
+//! - `src/perms.vlt`: Claude Code's Bash permission rules, for `vrun mcp` (pure).
 //! - `src/spill.vlt`: the raw output's private file and its retention.
 //! - `src/live.vlt`: pipes, signals, the child, and the event loop.
 //! - `src/ports.vlt`, `src/jobs.vlt`, `src/serve.vlt`, `src/host.vlt`: `vrun mcp`: its capabilities,
@@ -38,5 +39,5 @@ macro_rules! voltaic {
 }
 
 voltaic!(
-    noise, engine, command, hook, spill, live, ports, jobs, serve, host, app
+    noise, engine, command, hook, perms, spill, live, ports, jobs, serve, host, app
 );

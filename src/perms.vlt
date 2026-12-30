@@ -1,0 +1,931 @@
+-- Claude Code's Bash permission rules, applied by `vrun mcp` itself. Pure.
+--
+-- Claude Code's rules see an MCP tool's name, never its arguments: allowing
+-- `mcp__vrun__run` would allow every command. So `run` reads the same
+-- `permissions.allow`, `ask` and `deny` lists from the same settings files and
+-- matches their `Bash(...)` rules against each command the way Claude Code
+-- documents it (https://code.claude.com/docs/en/permissions):
+--
+--   - `Bash`, `Bash()` and `Bash(*)` match every command.
+--   - `*` stands for any text, anywhere in the rule. A trailing ` *` that is
+--     the rule's only wildcard also matches the bare command (`Bash(ls *)`
+--     matches `ls`, not `lsof`). `:*` at the end is the same as ` *`.
+--   - A command is split at `&&`, `||`, `;`, `|`, `|&`, `&` and newlines, and
+--     commands inside `$(...)`, backquotes, `<(...)` and subshells count too.
+--     Deny and ask stop the call when any part matches; allow needs every part.
+--   - Before matching, the wrappers timeout, time, nice, nohup, stdbuf,
+--     command (not `command -v`), builtin, noglob and a flagless xargs are
+--     stripped. Deny and ask also match past any leading assignment, allow only
+--     past known-safe ones.
+--   - Deny wins over ask, ask over allow.
+--
+-- What is left decides by the mode, as the built-in would: bypassPermissions
+-- runs it, dontAsk denies it, any other mode would prompt. MCP has no prompt,
+-- so "would prompt" (an ask rule included) is a refusal that tells the agent to
+-- ask the user. README "Permissions" lists every place this differs from the
+-- built-in.
+
+import serde_json::Value
+
+-- The session's permission mode.
+@derive Debug Clone Copy PartialEq Eq
+pub data Mode
+  = Default
+  | AcceptEdits
+  | Plan
+  | Auto
+  | DontAsk
+  | Bypass
+
+-- A mode by its settings name; `manual` is `default`.
+pub mode_named : &str -> Option Mode
+mode_named s =
+  | s == "default" || s == "manual" = Some Mode::Default
+  | s == "acceptEdits"              = Some Mode::AcceptEdits
+  | s == "plan"                     = Some Mode::Plan
+  | s == "auto"                     = Some Mode::Auto
+  | s == "dontAsk"                  = Some Mode::DontAsk
+  | s == "bypassPermissions"        = Some Mode::Bypass
+  | _                               = None
+
+pub mode_name : Mode -> String
+mode_name m =
+  | m == Mode::Default     = .to_string "default"
+  | m == Mode::AcceptEdits = .to_string "acceptEdits"
+  | m == Mode::Plan        = .to_string "plan"
+  | m == Mode::Auto        = .to_string "auto"
+  | m == Mode::DontAsk     = .to_string "dontAsk"
+  | _                      = .to_string "bypassPermissions"
+
+-- One Bash rule: as written, the file it came from, and its pattern (None:
+-- every command).
+@derive Debug Clone PartialEq Eq
+pub data Rule
+  pub text    String
+  pub from    String
+  pub pattern (Option String)
+
+-- A rule as Claude Code reads it, or None for a rule on another tool.
+pub rule_of : &str -> &str -> Option Rule
+rule_of written from =
+  t     = written.trim ()
+  inner = (t.strip_prefix "Bash(").and_then (\r -> r.strip_suffix ')')
+  | t == "Bash"      = Some (rule_with t from None)
+  | inner is Some i  =
+    spec =
+      | i.strip_suffix ":*" is Some stem = "{stem} *"
+      | _                                = i.to_string ()
+    | spec.is_empty () || spec == "*" = Some (rule_with t from None)
+    | _                               = Some (rule_with t from (Some spec))
+  | _                = None
+
+rule_with : &str -> &str -> Option String -> Rule
+rule_with t from pattern = Rule {
+  text = t.to_string (),
+  from = from.to_string (),
+  pattern,
+}
+
+-- `*` stands for any text; everything else is literal.
+pub glob : &str -> &str -> bool
+glob pattern text =
+  parts = (pattern.split '*').collect () : Vec (&str)
+  n     = parts.len ()
+  first = parts[0]
+  last  = parts[n - 1]
+  | n == 1                                                                         = pattern == text
+  | text.len () < first.len () + last.len () || !(text.starts_with first) || !(text.ends_with last) = false
+  | _                                                                              =
+    end     = text.len () - last.len ()
+    mut pos = first.len ()
+    mut ok  = true
+    mut it  = ((parts.get (1..n - 1)).unwrap_or (&[])).iter ()
+    loop
+      Some p = it.next () else break
+      found = (text.get (pos..end)).and_then (\rest -> rest.find (*p))
+      | found is Some k =
+        pos := pos + k + p.len ()
+      | _               =
+        ok := false
+        break
+    ok
+
+-- Whether `rule` matches one command's text.
+pub fits : &Rule -> &str -> bool
+fits rule text =
+  | rule.pattern.clone () is Some p =
+    bare = (p.strip_suffix " *").is_some_and (\stem -> text == stem && !(stem.contains '*'))
+    bare || glob (&p) text
+  | _                              = true
+
+-- One simple command: its words as written (quotes kept), and whether it had a
+-- redirection (taken out of the words, with its target).
+@derive Debug Clone PartialEq Eq
+pub data Cmd
+  pub words    (Vec String)
+  pub redirect bool
+
+data Scan
+  out      (Vec Cmd)
+  words    (Vec String)
+  word     String
+  in_word  bool
+  redirect bool
+  target   bool
+  dangling bool
+  begun    bool
+
+close : &mut Scan -> ()
+close s =
+  | s.in_word && s.target =
+    s.word.clear ()
+    s.target := false
+  | s.in_word             =
+    s.words.push (std::mem::take (&mut s.word))
+  s.in_word := false
+  ()
+
+finish : &mut Scan -> ()
+finish s =
+  close s
+  | !(s.words.is_empty ()) =
+    s.out.push (Cmd {
+      words = std::mem::take (&mut s.words),
+      redirect = s.redirect,
+    })
+    s.dangling := false
+  s.redirect := false
+  s.begun := false
+  ()
+
+-- An operator that needs a command after it: `&&`, `||`, `|`, `|&`. False when
+-- nothing came before it.
+joined_by : &mut Scan -> bool
+joined_by s =
+  close s
+  | s.words.is_empty () && !s.begun =
+    return false
+  finish s
+  s.dangling := true
+  true
+
+ch : &[(usize, char)] -> usize -> char
+ch cs i = (cs.get i).map_or '\u{0}' (\c -> c.1)
+
+text_of : &[(usize, char)] -> usize -> usize -> String
+text_of cs from to = ((((cs.get (from..to)).unwrap_or (&[])).iter ()).map (\c -> c.1)).collect ()
+
+-- The simple commands of `text`, those nested in substitutions and subshells
+-- included, or None when it is not something Claude Code would split: an open
+-- quote, an unbalanced parenthesis, `&&` or `||` with nothing after it, a
+-- here-document.
+pub scan : &str -> Option (Vec Cmd)
+scan text =
+  cs    = text.char_indices ().collect () : Vec (usize, char)
+  n     = cs.len ()
+  mut s = Scan {
+    out = Vec::new (),
+    words = Vec::new (),
+    word = String::new (),
+    in_word = false,
+    redirect = false,
+    target = false,
+    dangling = false,
+    begun = false,
+  }
+  mut i = 0 : usize
+  loop
+    | i >= n =
+      break
+    c = ch (&cs) i
+    d = ch (&cs) (i + 1)
+    | c == '\\' && d == '\n'                         =
+      close (&mut s)
+      i += 2
+    | c == ' ' || c == '\t'                          =
+      close (&mut s)
+      i += 1
+    | c == '\n' || c == ';'                          =
+      finish (&mut s)
+      i += 1
+    | c == '&' && d == '&' || c == '|' && d == '|' || c == '|' && d == '&' =
+      | !(joined_by (&mut s)) =
+        return None
+      i += 2
+    | c == '|'                                       =
+      | !(joined_by (&mut s)) =
+        return None
+      i += 1
+    | c == '&' && d != '>'                           =
+      finish (&mut s)
+      i += 1
+    | (c == '<' || c == '>') && d == '('             =
+      Some next = substituted (&cs) (i + 1) (&mut s) else return None
+      i := next
+    | c == '<' || c == '>' || c == '&'               =
+      Some next = redirected (&cs) i (&mut s) else return None
+      i := next
+    | c == '#' && !s.in_word                         =
+      loop
+        | i >= n || ch (&cs) i == '\n' =
+          break
+        i += 1
+    | c == '(' && !s.in_word && s.words.is_empty ()  =
+      Some shut = closing (&cs) i else return None
+      inner     = text_of (&cs) (i + 1) shut
+      s.out.extend ((scan (&inner))?)
+      s.begun := true
+      s.dangling := false
+      i := shut + 1
+    | c == '(' || c == ')'                           =
+      return None
+    | _                                              =
+      Some next = word_part (&cs) i (&mut s) else return None
+      i := next
+  finish (&mut s)
+  | s.dangling = None
+  | _          = Some s.out
+
+-- A redirection from `i`: `>`, `>>`, `<`, `&>`, `2>&1`, `>|`, `<<<`; a digit word
+-- just before it is its file descriptor. Its target is the next word, or the
+-- rest after `&`. A here-document is None.
+redirected : &[(usize, char)] -> usize -> &mut Scan -> Option usize
+redirected cs start s =
+  | s.in_word && s.word.chars ().all (\c -> c.is_ascii_digit ()) =
+    s.word.clear ()
+    s.in_word := false
+  close s
+  mut i  = start
+  mut op = String::new ()
+  loop
+    c = ch cs i
+    | !(c == '<' || c == '>' || c == '&' || c == '|') =
+      break
+    op.push c
+    i += 1
+  | op.starts_with "<<" && !(op.starts_with "<<<") =
+    return None
+  s.redirect := true
+  s.begun := true
+  | op.ends_with '&' && (ch cs i == '-' || (ch cs i).is_ascii_digit ()) =
+    loop
+      | !(ch cs i == '-' || (ch cs i).is_ascii_digit ()) =
+        break
+      i += 1
+  | _ =
+    s.target := true
+  Some i
+
+-- The index of the `)` that closes the `(` at `open`, quotes and escapes
+-- skipped.
+closing : &[(usize, char)] -> usize -> Option usize
+closing cs open =
+  n         = cs.len ()
+  mut depth = 0 : usize
+  mut i     = open
+  mut found = None : Option usize
+  loop
+    | i >= n || found.is_some () =
+      break
+    c = ch cs i
+    | c == '\\'  =
+      i += 2
+    | c == '\''  =
+      i += 1
+      loop
+        | i >= n || ch cs i == '\'' =
+          break
+        i += 1
+      i += 1
+    | c == '"'   =
+      i += 1
+      loop
+        | i >= n || ch cs i == '"' =
+          break
+        | ch cs i == '\\' =
+          i += 1
+        i += 1
+      i += 1
+    | c == '('   =
+      depth += 1
+      i += 1
+    | c == ')'   =
+      depth -= 1
+      | depth == 0 =
+        found := Some i
+      i += 1
+    | _          =
+      i += 1
+  found
+
+-- The commands inside `(...)` starting at `open`, added to the scan; the
+-- index after it.
+substituted : &[(usize, char)] -> usize -> &mut Scan -> Option usize
+substituted cs open s =
+  Some shut = closing cs open else return None
+  inner     = text_of cs (open + 1) shut
+  -- `$((...))` is arithmetic, not a command.
+  | !(inner.starts_with '(') =
+    s.out.extend ((scan (&inner))?)
+  s.word.push_str (&text_of cs (open - 1) (shut + 1))
+  s.in_word := true
+  Some (shut + 1)
+
+-- One piece of a word from `i`, as written: a quoted run, an escape, a
+-- substitution (its commands added to the scan) or a character.
+word_part : &[(usize, char)] -> usize -> &mut Scan -> Option usize
+word_part cs start s =
+  n     = cs.len ()
+  c     = ch cs start
+  mut i = start + 1
+  s.in_word := true
+  | c == '\\'                                =
+    | i >= n =
+      return None
+    s.word.push c
+    s.word.push (ch cs i)
+    Some (i + 1)
+  | c == '$' && ch cs i == '('               = substituted cs i s
+  | c == '`'                                 =
+    loop
+      | i >= n || ch cs i == '`' =
+        break
+      | ch cs i == '\\' =
+        i += 1
+      i += 1
+    | i >= n =
+      return None
+    s.out.extend ((scan (&text_of cs (start + 1) i))?)
+    s.word.push_str (&text_of cs start (i + 1))
+    Some (i + 1)
+  | c == '\''                                =
+    loop
+      | i >= n || ch cs i == '\'' =
+        break
+      i += 1
+    | i >= n =
+      return None
+    s.word.push_str (&text_of cs start (i + 1))
+    Some (i + 1)
+  | c == '"'                                 =
+    s.word.push c
+    loop
+      | i >= n || ch cs i == '"' =
+        break
+      | ch cs i == '\\' =
+        s.word.push '\\'
+        i += 1
+        s.word.push (ch cs i)
+        i += 1
+      | ch cs i == '$' && ch cs (i + 1) == '(' =
+        Some next = substituted cs (i + 1) s else return None
+        i := next
+      | ch cs i == '`' =
+        Some next = word_part cs i s else return None
+        i := next
+      | _ =
+        s.word.push (ch cs i)
+        i += 1
+    | i >= n =
+      return None
+    s.word.push '"'
+    Some (i + 1)
+  | _                                        =
+    s.word.push c
+    Some i
+
+-- A word with its quotes and escapes taken out.
+pub plain : &str -> String
+plain w =
+  mut out = String::new ()
+  mut esc = false
+  mut it  = w.chars ()
+  loop
+    Some c = it.next () else break
+    | esc                    =
+      out.push c
+      esc := false
+    | c == '\\'              =
+      esc := true
+    | c == '\'' || c == '"'  = ()
+    | _                      =
+      out.push c
+  out
+
+-- Words that open or close a compound statement around a command.
+const KEYWORDS : &[&str] = &["if", "then", "elif", "else", "do", "while", "until", "!", "fi", "done", "esac"]
+
+-- Words after which nothing in the same command runs.
+const HEADS : &[&str] = &["for", "select", "case", "function"]
+
+-- Environment variables an allow rule matches past (deny and ask match past any).
+const SAFE_ENV : &[&str] = &["NODE_ENV", "RUST_LOG", "RUST_BACKTRACE", "CARGO_TERM_COLOR", "NO_COLOR", "FORCE_COLOR", "CI", "TERM", "LANG", "LC_ALL", "TZ", "PYTHONUNBUFFERED"]
+
+-- The command's own words: compound-statement keywords and braces taken off.
+pub body : &[String] -> Vec String
+body words =
+  mut rest = words
+  loop
+    Some w = rest.first () else break
+    p = plain w
+    | !(KEYWORDS.contains (&p.as_str ()) || p == "\u{7b}" || p == "\u{7d}") =
+      break
+    rest := dropped rest 1
+  | (rest.first ()).is_some_and (\w -> HEADS.contains (&(plain w).as_str ())) = Vec::new ()
+  | _                                                                         = rest.to_vec ()
+
+dropped : &[String] -> usize -> &[String]
+dropped words k = (words.get (k..words.len ())).unwrap_or (&[])
+
+-- `name=value`, its name a shell variable name.
+assigned : &str -> Option String
+assigned w =
+  | w.split_once '=' is Some (name, _) =
+    | !(name.is_empty ()) && !(name.starts_with (\c : char -> c.is_ascii_digit ())) && name.chars ().all (\c -> c.is_ascii_alphanumeric () || c == '_') = Some (name.to_string ())
+    | _ = None
+  | _ = None
+
+-- Options off the front; `valued` ones take the next word too.
+past_options : given <'a> &'a [String] -> &[&str] -> &'a [String]
+past_options words valued =
+  mut rest = words
+  loop
+    Some w = rest.first () else break
+    p = plain w
+    | !(p.starts_with '-') || p == "-" =
+      break
+    | p == "--" =
+      rest := dropped rest 1
+      break
+    skip =
+      | valued.contains (&p.as_str ()) = 2
+      | _                              = 1
+    rest := dropped rest skip
+  rest
+
+-- The command past leading assignments (any, or only safe ones) and the
+-- wrappers that only run their argument.
+pub stripped : &[String] -> bool -> &[String]
+stripped words any_env =
+  mut rest = words
+  loop
+    Some w = rest.first () else break
+    more = dropped rest 1
+    name = plain w
+    next = (more.first ()).map_or (String::new ()) (\m -> plain m)
+    var  = assigned (&name)
+    | var.is_some ()                                                     =
+      | !(any_env || var.is_some_and (\v -> SAFE_ENV.contains (&v.as_str ()))) =
+        break
+      rest := more
+    | name == "timeout"                                                  =
+      rest := dropped (past_options more (&["-k", "-s", "--kill-after", "--signal"])) 1
+    | name == "nice"                                                     =
+      rest := past_options more (&["-n", "--adjustment"])
+    | name == "stdbuf"                                                   =
+      rest := past_options more (&["-i", "-o", "-e"])
+    | name == "time" || name == "command" && !(next == "-v" || next == "-V") =
+      rest := past_options more (&[])
+    | name == "nohup" || name == "builtin" || name == "noglob" || name == "xargs" && !(next.is_empty ()) && !(next.starts_with '-') =
+      rest := more
+    | _                                                                  =
+      break
+  rest
+
+-- The built-in's read-only commands, approved in every mode on paths in the
+-- working directory; acceptEdits adds the common file commands.
+const READ_ONLY : &[&str] = &["ls", "cat", "echo", "pwd", "head", "tail", "grep", "find", "wc", "which", "diff", "stat", "du", "cd"]
+const GIT_READ : &[&str] = &["status", "log", "diff", "show", "blame", "rev-parse", "ls-files"]
+const FILE_EDITS : &[&str] = &["mkdir", "touch", "mv", "cp"]
+const FIND_ACTS : &[&str] = &["-exec", "-execdir", "-ok", "-okdir", "-delete", "-fprint", "-fprint0", "-fprintf", "-fls"]
+
+-- Whether `words` (wrappers stripped) is a command the built-in runs without
+-- asking in `mode`: no redirection, no expansion, no path outside the working
+-- directory (no `/…`, `~…` or `..`).
+pub read_only : &[String] -> bool -> Mode -> bool
+read_only words redirect mode =
+  Some first = words.first () else return false
+  name  = plain first
+  args  = (((dropped words 1).iter ()).map (\w -> plain w)).collect () : Vec String
+  local = args.iter ().all (\a -> !(a.starts_with '/' || a.starts_with '~' || a.contains ".." || a.contains '$' || a.contains '`'))
+  sub   = (args.first ()).map_or "" (\a -> a.as_str ())
+  known =
+    | name == "git"  = GIT_READ.contains (&sub) && !(args.iter ().any (\a -> a.starts_with "--output" || a == "-o"))
+    | name == "find" = !(args.iter ().any (\a -> FIND_ACTS.contains (&a.as_str ())))
+    | _              = READ_ONLY.contains (&name.as_str ()) || mode == Mode::AcceptEdits && FILE_EDITS.contains (&name.as_str ())
+  known && local && !redirect && !(first.contains '$')
+
+-- The rules of a session: allow, ask, deny, the mode, and a settings file that
+-- could not be read (then everything is refused).
+@derive Debug Clone PartialEq Eq
+pub data Policy
+  pub allow  (Vec Rule)
+  pub ask    (Vec Rule)
+  pub deny   (Vec Rule)
+  pub mode   Mode
+  pub broken (Option String)
+
+-- No rules in `mode`.
+pub open_policy : Mode -> Policy
+open_policy mode = Policy {
+  allow = Vec::new (),
+  ask = Vec::new (),
+  deny = Vec::new (),
+  mode,
+  broken = None,
+}
+
+-- What the rules say of a command.
+@derive Debug Clone PartialEq Eq
+pub data Verdict
+  = Pass
+  | Denied String
+  | Asked String
+
+-- Why a verdict refuses, or None when it lets the command run.
+pub refusal : &Verdict -> Option String
+refusal v =
+  | v is Verdict::Denied why = Some why.clone ()
+  | v is Verdict::Asked why  = Some why.clone ()
+  | _                        = None
+
+-- The texts deny and ask rules are matched against: each command as written
+-- and past its wrappers; the whole text when it cannot be split.
+pub deny_texts : &str -> Vec String
+deny_texts command =
+  Some cmds = scan command else return [command.trim ().to_string ()].to_vec ()
+  mut out = Vec::new () : Vec String
+  mut it  = cmds.iter ()
+  loop
+    Some c = it.next () else break
+    b = body (&c.words)
+    | !(b.is_empty ()) =
+      out.push (b.join " ")
+      out.push ((stripped (&b) true).join " ")
+  out
+
+first_hit : &[Rule] -> &[String] -> Option (Rule, String)
+first_hit rules texts =
+  mut it = rules.iter ()
+  mut hit = None : Option (Rule, String)
+  loop
+    Some r = it.next () else break
+    | texts.iter ().find (\t -> fits r t) is Some t =
+      hit := Some ((r.clone (), t.to_string ()))
+      break
+  hit
+
+asking : String -> String -> String
+asking text why = "`{text}` needs the user's approval ({why}). vrun cannot prompt: ask the user, or run it with the Bash tool, which prompts."
+
+-- Deny and ask rules only: the first rule that stops `command`.
+pub stopped : &Policy -> &str -> Verdict
+stopped policy command =
+  | policy.broken.clone () is Some why =
+    return Verdict::Denied why
+  texts = deny_texts command
+  | first_hit (&policy.deny) (&texts) is Some (r, t) = Verdict::Denied "denied by {r.text} in {r.from}: `{t}`"
+  | first_hit (&policy.ask) (&texts) is Some (r, t)  = Verdict::Asked (asking t "{r.text} in {r.from} asks")
+  | _                                                 = Verdict::Pass
+
+-- The whole decision: deny and ask rules, then allow rules and the read-only
+-- commands for every part, then the mode for what is left.
+pub decide : &Policy -> &str -> Verdict
+decide policy command =
+  first = stopped policy command
+  | first != Verdict::Pass =
+    return first
+  every = policy.allow.iter ().any (\r -> r.pattern.is_none ())
+  Some cmds = scan command else return unlisted policy every (command.trim ().to_string ())
+  mut open = None : Option String
+  mut it   = cmds.iter ()
+  loop
+    Some c = it.next () else break
+    b    = body (&c.words)
+    bare = stripped (&b) false
+    text = bare.join " "
+    | !((stripped (&b) true).is_empty ()) && !(policy.allow.iter ().any (\r -> fits r (&text))) && !(read_only bare c.redirect policy.mode) =
+      open := Some text
+      break
+  | open is Some t = unlisted policy every t
+  | _              = Verdict::Pass
+
+-- A part no rule allows: the mode decides.
+unlisted : &Policy -> bool -> String -> Verdict
+unlisted policy every text =
+  m = policy.mode
+  | every || m == Mode::Bypass = Verdict::Pass
+  | m == Mode::DontAsk         = Verdict::Denied "no allow rule matches `{text}` (mode dontAsk)"
+  | _                          = Verdict::Asked (asking text "no allow rule matches it; mode {mode_name m}")
+
+-- The policy of the settings files, lowest precedence first (user, project,
+-- local, managed): each a path and its text, or why it could not be read. Rule
+-- lists add up across files; the mode is `forced` if given, else the last file's
+-- `defaultMode`; any `disableBypassPermissionsMode: "disable"` turns bypass off.
+pub policy_of : &[(String, Result String String)] -> Option Mode -> Policy
+policy_of files forced =
+  mut p         = open_policy Mode::Default
+  mut set       = None : Option Mode
+  mut no_bypass = false
+  mut it        = files.iter ()
+  loop
+    Some (path, read) = it.next () else break
+    | read is Err why =
+      p.broken := Some "settings file {path} could not be read ({why}). Refused (fail closed)."
+    | read is Ok text && text.trim ().is_empty () = ()
+    | read is Ok text =
+      parsed = serde_json::from_str (text) : Result Value serde_json::Error
+      | parsed is Ok v =
+        perms = &v["permissions"]
+        rules_into (&mut p.allow) (&perms["allow"]) path
+        rules_into (&mut p.ask) (&perms["ask"]) path
+        rules_into (&mut p.deny) (&perms["deny"]) path
+        named = (perms["defaultMode"].as_str ()).and_then mode_named
+        set := named.or set
+        no_bypass := no_bypass || perms["disableBypassPermissionsMode"].as_str () == Some "disable"
+      | _ =
+        p.broken := Some "settings file {path} is not JSON. Refused (fail closed)."
+  mode = (forced.or set).unwrap_or Mode::Default
+  p.mode :=
+    | mode == Mode::Bypass && no_bypass = Mode::Default
+    | _                                 = mode
+  p
+
+rules_into : &mut Vec Rule -> &Value -> &str -> ()
+rules_into into list from =
+  | list.as_array () is Some all =
+    mut it = all.iter ()
+    loop
+      Some r = it.next () else break
+      | (r.as_str ()).and_then (\s -> rule_of s from) is Some rule =
+        into.push rule
+  ()
+
+-- The mode Claude Code was started in, from its command line:
+-- `--permission-mode M` (or `=M`), else `--dangerously-skip-permissions`.
+pub argv_mode : &[String] -> Option Mode
+argv_mode argv =
+  mut named = None : Option Mode
+  mut skip  = false
+  mut i     = 0 : usize
+  loop
+    Some a = argv.get i else break
+    | a == "--permission-mode"                         =
+      named := (argv.get (i + 1)).and_then (\m -> mode_named m)
+    | a.strip_prefix "--permission-mode=" is Some m   =
+      named := mode_named m
+    | a == "--dangerously-skip-permissions"            =
+      skip := true
+    i += 1
+  | named.is_some () = named
+  | skip             = Some Mode::Bypass
+  | _                = None
+
+-- The settings files Claude Code reads, lowest precedence first: the user's
+-- (`config` is CLAUDE_CONFIG_DIR), the project's, its local one, then managed.
+pub settings_paths : Option String -> &str -> &str -> Vec String
+settings_paths config home project =
+  user = config.unwrap_or ("{home}/.claude")
+  [
+    "{user}/settings.json",
+    "{project}/.claude/settings.json",
+    "{project}/.claude/settings.local.json",
+    .to_string "/etc/claude-code/managed-settings.json",
+  ].to_vec ()
+
+@cfg test
+rule : &str -> Rule
+rule text = (rule_of text "s.json").expect "a Bash rule"
+
+@cfg test
+allows : &str -> &str -> bool
+allows r text = fits (&rule r) text
+
+test "rules: the forms Claude Code reads"
+  assert_eq! \-> (rule "Bash").pattern \-> None
+  assert_eq! \-> (rule "Bash()").pattern \-> None
+  assert_eq! \-> (rule "Bash(*)").pattern \-> None
+  assert_eq! \-> (rule " Bash(ls:*) ").pattern \-> Some (.to_string "ls *")
+  assert_eq! \-> (rule "Bash(git:* push)").pattern \-> Some (.to_string "git:* push")
+  assert_eq! \-> (rule "Bash(npm run build)").text \-> "Bash(npm run build)"
+  assert! \-> (rule_of "Read(~/.ssh/**)" "s").is_none () && (rule_of "Bash(x" "s").is_none () && (rule_of "mcp__vrun__run" "s").is_none ()
+
+test "wildcards: the documented table"
+  mut it = [
+    ("Bash(npm run build)", "npm run build", true),
+    ("Bash(npm run build)", "npm run build --watch", false),
+    ("Bash(npm run *)", "npm run build", true),
+    ("Bash(npm run *)", "npm run test --watch", true),
+    ("Bash(npm run *)", "npm run", true),
+    ("Bash(npm run *)", "npm install", false),
+    ("Bash(git log * main)", "git log --oneline main", true),
+    ("Bash(git log * main)", "git log main", false),
+    ("Bash(git log * main)", "git push origin main", false),
+    ("Bash(git * main)", "git merge main", true),
+    ("Bash(git * main)", "git push origin main", true),
+    ("Bash(git * main)", "git log", false),
+    ("Bash(* --version)", "node --version", true),
+    ("Bash(* --version)", "node -v", false),
+    ("Bash(ls *)", "ls -la", true),
+    ("Bash(ls *)", "ls", true),
+    ("Bash(ls *)", "lsof", false),
+    ("Bash(ls*)", "lsof", true),
+    ("Bash(ls*)", "ls -la", true),
+    ("Bash(* --help *)", "npm --help x", true),
+    ("Bash(* --help *)", "npm --help", false),
+    ("Bash(ls:*)", "ls", true),
+    ("Bash(ls:*)", "ls -la", true),
+    ("Bash(ls:*)", "lsof", false),
+    ("Bash(git:* push)", "git push", false),
+    ("Bash(git:* push)", "git:x push", true),
+    ("Bash(a*b*c)", "abc", true),
+    ("Bash(a*b*c)", "ac", false),
+    ("Bash(a*bc*c)", "abc", false),
+    ("Bash", "anything at all", true),
+  ].iter ()
+  loop
+    Some (r, t, want) = it.next () else break
+    assert_eq! \-> allows r t \-> *want \-> "{r} on {t}"
+
+@cfg test
+texts : &str -> Option (Vec String)
+texts command = (scan command).map (\cs -> (cs.iter ().map (\c -> c.words.join " ")).collect ())
+
+@cfg test
+strs : &[&str] -> Option (Vec String)
+strs v = Some ((v.iter ().map (\s -> s.to_string ())).collect ())
+
+test "scan: every separator, nested commands, redirections out"
+  assert_eq! \-> texts "a && b || c; d | e |& f & g\nh" \-> strs (&["a", "b", "c", "d", "e", "f", "g", "h"])
+  assert_eq! \-> texts "echo \"$(git push)\" `rm x` $(ls $(pwd))" \-> strs (&["git push", "rm x", "pwd", "ls $(pwd)", "echo \"$(git push)\" `rm x` $(ls $(pwd))"])
+  assert_eq! \-> texts "(cd x && make) && diff <(a) b" \-> strs (&["cd x", "make", "a", "diff <(a) b"])
+  assert_eq! \-> texts "cargo test 2>&1 >out.log; ls>x <in 2> e &>f >&2 2>&-" \-> strs (&["cargo test", "ls"])
+  assert_eq! \-> texts "git commit -m 'a && b' \"c; d\" e\\;f # g && h" \-> strs (&["git commit -m 'a && b' \"c; d\" e\\;f"])
+  assert_eq! \-> texts "echo $((1 + 2)) \"a\\\"b\" x\\\n y" \-> strs (&["echo $((1 + 2)) \"a\\\"b\" x y"])
+  c = (scan "ls > x").expect "scanned"
+  assert! \-> c[0].redirect
+  assert! \-> !((scan "ls x").expect "scanned")[0].redirect
+  assert_eq! \-> texts "a &&\n b" \-> strs (&["a", "b"])
+  assert_eq! \-> texts "echo \"`date`\"" \-> strs (&["date", "echo \"`date`\""])
+  assert_eq! \-> texts "x $(a \\) \"b\\\"c\")" \-> strs (&["a \\) \"b\\\"c\"", "x $(a \\) \"b\\\"c\")"])
+  assert_eq! \-> texts "echo `a \\` b`" \-> strs (&["a \\` b", "echo `a \\` b`"])
+  assert! \-> !(read_only (&[]) false Mode::Default)
+  assert_eq! \-> texts "x $(a ')' b)" \-> strs (&["a ')' b", "x $(a ')' b)"])
+  assert_eq! \-> texts "" \-> strs (&[])
+
+test "scan: what Claude Code would not split"
+  mut it = ["npm test &&", "a ||", "a |", "&& a", "| a", "a 'b", "a \"b", "a `b", "a $(b", "a \\", "(a", "a)", "f() x", "cat <<E\nx\nE", "a \"$(b\"", "a \"`b\"", "a $(b 'c)", "x <(a 'b)"].iter ()
+  loop
+    Some c = it.next () else break
+    assert_eq! \-> scan c \-> None \-> "{c}"
+  assert! \-> (scan "a <<< x").is_some ()
+  assert! \-> (scan "(a) && b").is_some ()
+
+test "words: plain, keywords off, heads drop the command"
+  assert_eq! \-> plain "'a b'\"c\"\\ d" \-> "a bc d"
+  w = ((["if", "!", "\u{7b}", "cargo", "test"].iter ()).map (\s -> s.to_string ())).collect () : Vec String
+  assert_eq! \-> body (&w) \-> [.to_string "cargo", .to_string "test"].to_vec ()
+  f = ((["for", "i", "in", "1"].iter ()).map (\s -> s.to_string ())).collect () : Vec String
+  assert! \-> (body (&f)).is_empty ()
+  assert! \-> (body (&[.to_string "done"])).is_empty ()
+
+@cfg test
+words : &str -> Vec String
+words text = (text.split_whitespace ().map (\w -> w.to_string ())).collect ()
+
+@cfg test
+strip : &str -> bool -> String
+strip text any = (stripped (&words text) any).join " "
+
+test "wrappers and assignments: what is stripped before matching"
+  assert_eq! \-> strip "timeout 30 npm test" false \-> "npm test"
+  assert_eq! \-> strip "timeout -k 5 --preserve-status 30s npm test" false \-> "npm test"
+  assert_eq! \-> strip "time -p nice -n 10 nohup stdbuf -o L npm test" false \-> "npm test"
+  assert_eq! \-> strip "command builtin noglob npm test" false \-> "npm test"
+  assert_eq! \-> strip "command -v npm" false \-> "command -v npm"
+  assert_eq! \-> strip "xargs grep x" false \-> "grep x"
+  assert_eq! \-> strip "xargs -n1 grep x" false \-> "xargs -n1 grep x"
+  assert_eq! \-> strip "xargs" false \-> "xargs"
+  assert_eq! \-> strip "NODE_ENV=test npm test" false \-> "npm test"
+  assert_eq! \-> strip "FOO=bar npm test" false \-> "FOO=bar npm test"
+  assert_eq! \-> strip "FOO=bar rm -rf tmp" true \-> "rm -rf tmp"
+  assert_eq! \-> strip "1A=x =y ls" true \-> "1A=x =y ls"
+  assert_eq! \-> strip "nice -- ls" true \-> "ls"
+
+@cfg test
+policy : &[&str] -> &[&str] -> &[&str] -> Mode -> Policy
+policy allow ask deny mode = Policy {
+  allow = (allow.iter ().map (\r -> rule r)).collect (),
+  ask = (ask.iter ().map (\r -> rule r)).collect (),
+  deny = (deny.iter ().map (\r -> rule r)).collect (),
+  mode,
+  broken = None,
+}
+
+@cfg test
+kind : Verdict -> String
+kind v =
+  | v == Verdict::Pass        = .to_string "pass"
+  | v is Verdict::Denied _    = .to_string "deny"
+  | _                         = .to_string "ask"
+
+test "decide: deny wins over ask, ask over allow, on any part"
+  p = policy (&["Bash(git *)", "Bash(aws s3 ls)"]) (&["Bash(git push *)"]) (&["Bash(aws *)", "Bash(rm *)"]) Mode::Default
+  assert_eq! \-> kind (decide (&p) "aws s3 ls") \-> "deny"
+  assert_eq! \-> kind (decide (&p) "git push origin") \-> "ask"
+  assert_eq! \-> kind (decide (&p) "git status && git log") \-> "pass"
+  assert_eq! \-> kind (decide (&p) "git fetch && make") \-> "ask"
+  assert_eq! \-> kind (decide (&p) "echo \"$(rm -rf x)\"") \-> "deny"
+  assert_eq! \-> kind (decide (&p) "FOO=1 rm -rf x") \-> "deny"
+  assert_eq! \-> kind (decide (&p) "timeout 9 git push") \-> "ask"
+  assert_eq! \-> kind (decide (&p) "cd /tmp && git push -f") \-> "ask"
+  assert_eq! \-> kind (decide (&p) "for f in a; do rm $f; done") \-> "deny"
+  d = decide (&p) "git push"
+  assert_eq! \-> d \-> Verdict::Asked (.to_string "`git push` needs the user's approval (Bash(git push *) in s.json asks). vrun cannot prompt: ask the user, or run it with the Bash tool, which prompts.")
+  assert_eq! \-> decide (&p) "rm x" \-> Verdict::Denied (.to_string "denied by Bash(rm *) in s.json: `rm x`")
+
+test "decide: the mode decides what no rule allows"
+  mut it = [
+    (Mode::Default, "make", "ask"),
+    (Mode::Plan, "make", "ask"),
+    (Mode::Auto, "make", "ask"),
+    (Mode::AcceptEdits, "make", "ask"),
+    (Mode::DontAsk, "make", "deny"),
+    (Mode::Bypass, "make", "pass"),
+    (Mode::Default, "ls -la src && git status && cat a | wc -l", "pass"),
+    (Mode::Default, "cat /etc/passwd", "ask"),
+    (Mode::Default, "cat ../x", "ask"),
+    (Mode::Default, "cat $HOME/x", "ask"),
+    (Mode::Default, "ls > out", "ask"),
+    (Mode::Default, "find . -name x", "pass"),
+    (Mode::Default, "find . -delete", "ask"),
+    (Mode::Default, "git diff --output=x", "ask"),
+    (Mode::Default, "git push", "ask"),
+    (Mode::Default, "mkdir x", "ask"),
+    (Mode::AcceptEdits, "mkdir x && touch x/a", "pass"),
+    (Mode::Default, "NODE_ENV=x cat a", "pass"),
+    (Mode::Default, "a 'b", "ask"),
+    (Mode::Bypass, "a 'b", "pass"),
+    (Mode::Default, "X=1", "pass"),
+    (Mode::Default, "", "pass"),
+  ].iter ()
+  loop
+    Some (m, c, want) = it.next () else break
+    assert_eq! \-> kind (decide (&policy (&[]) (&[]) (&[]) (*m)) c) \-> *want \-> "{c} in {mode_name (*m)}"
+
+test "decide: allow rules, the catch-all, and an unsplittable command"
+  p = policy (&["Bash(npm test *)", "Bash(cargo:*)"]) (&[]) (&["Bash(curl *)"]) Mode::Default
+  assert_eq! \-> kind (decide (&p) "timeout 30 npm test --x") \-> "pass"
+  assert_eq! \-> kind (decide (&p) "FOO=1 npm test") \-> "ask"
+  assert_eq! \-> kind (decide (&p) "npm test && curl x") \-> "deny"
+  assert_eq! \-> kind (decide (&p) "cargo build 2>&1 | tail -3") \-> "pass"
+  assert_eq! \-> kind (decide (&p) "npm test &&") \-> "ask"
+  assert_eq! \-> kind (decide (&p) "curl 'x") \-> "deny"
+  all = policy (&["Bash"]) (&[]) (&[]) Mode::DontAsk
+  assert_eq! \-> kind (decide (&all) "npm test &&") \-> "pass"
+  assert_eq! \-> decide (&policy (&[]) (&[]) (&[]) Mode::DontAsk) "make" \-> Verdict::Denied (.to_string "no allow rule matches `make` (mode dontAsk)")
+  every = policy (&[]) (&[]) (&["Bash"]) Mode::Bypass
+  assert_eq! \-> kind (decide (&every) "ls") \-> "deny"
+  asks = policy (&["Bash"]) (&["Bash(git push *)"]) (&[]) Mode::Bypass
+  assert_eq! \-> kind (decide (&asks) "git push") \-> "ask"
+  assert_eq! \-> refusal (&Verdict::Pass) \-> None
+  assert_eq! \-> refusal (&Verdict::Asked (.to_string "a")) \-> Some (.to_string "a")
+  assert_eq! \-> refusal (&Verdict::Denied (.to_string "d")) \-> Some (.to_string "d")
+
+@cfg test
+file : &str -> &str -> (String, Result String String)
+file path text = (path.to_string (), Ok (text.to_string ()))
+
+test "settings: rules add up, the mode is the last set, bypass can be disabled"
+  user    = file "u" "{{\"permissions\":{{\"allow\":[\"Bash(git *)\",\"Read(x)\"],\"deny\":[\"Bash(rm *)\"],\"defaultMode\":\"acceptEdits\"}}}}"
+  project = file "p" "{{\"permissions\":{{\"ask\":[\"Bash(git push *)\"],\"deny\":[\"WebFetch\"],\"defaultMode\":\"plan\"}}}}"
+  local   = file "l" "  "
+  managed = file "m" "{{\"hooks\":{{}}}}"
+  p = policy_of (&[user.clone (), project.clone (), local, managed]) None
+  assert_eq! \-> (p.allow.len (), p.ask.len (), p.deny.len (), p.mode, p.broken.clone ()) \-> (1, 1, 1, Mode::Plan, None)
+  assert_eq! \-> p.deny[0].from \-> "u"
+  assert_eq! \-> (policy_of (std::slice::from_ref (&user)) (Some Mode::Bypass)).mode \-> Mode::Bypass
+  off = file "m" "{{\"permissions\":{{\"disableBypassPermissionsMode\":\"disable\"}}}}"
+  assert_eq! \-> (policy_of (&[user.clone (), off]) (Some Mode::Bypass)).mode \-> Mode::Default
+  assert_eq! \-> (policy_of (&[]) None).mode \-> Mode::Default
+  bad = policy_of (&[file "x" "{{nope"]) None
+  assert! \-> (bad.broken.clone ()).is_some_and (\b -> b.contains "x is not JSON")
+  assert_eq! \-> kind (decide (&bad) "ls") \-> "deny"
+  gone = policy_of (&[(.to_string "y", Err (.to_string "permission denied"))]) None
+  assert! \-> (gone.broken.clone ()).is_some_and (\b -> b.contains "y could not be read (permission denied)")
+
+test "the mode from Claude Code's command line, and the settings paths"
+  assert_eq! \-> argv_mode (&words "claude --dangerously-skip-permissions --verbose") \-> Some Mode::Bypass
+  assert_eq! \-> argv_mode (&words "claude --dangerously-skip-permissions --permission-mode plan") \-> Some Mode::Plan
+  assert_eq! \-> argv_mode (&words "claude --permission-mode=dontAsk") \-> Some Mode::DontAsk
+  assert_eq! \-> argv_mode (&words "claude --resume x") \-> None
+  assert_eq! \-> argv_mode (&words "claude --permission-mode") \-> None
+  mut it = ["default", "manual", "acceptEdits", "plan", "auto", "dontAsk", "bypassPermissions"].iter ()
+  loop
+    Some n = it.next () else break
+    m = (mode_named n).expect "a mode"
+    assert! \-> mode_name m == *n || *n == "manual"
+  assert_eq! \-> mode_named "yolo" \-> None
+  paths = settings_paths None "/h" "/p"
+  assert_eq! \-> paths \-> [.to_string "/h/.claude/settings.json", .to_string "/p/.claude/settings.json", .to_string "/p/.claude/settings.local.json", .to_string "/etc/claude-code/managed-settings.json"].to_vec ()
+  assert_eq! \-> (settings_paths (Some (.to_string "/c")) "/h" "/p")[0] \-> "/c/settings.json"
