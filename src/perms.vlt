@@ -683,6 +683,10 @@ policy_of files forced =
         no_bypass := no_bypass || perms["disableBypassPermissionsMode"].as_str () == Some "disable"
       | _ =
         p.broken := Some "settings file {path} is not JSON. Refused (fail closed)."
+  -- A deny rule on the whole Bash tool (`Bash`, `Bash()`, `Bash(*)`) turns the
+  -- built-in tool off: that is how the shell is handed over to vrun, so here it
+  -- denies no command. Denying every command is denying `mcp__vrun__run`.
+  p.deny.retain (\r -> r.pattern.is_some ())
   mode = (forced.or set).unwrap_or Mode::Default
   p.mode :=
     | mode == Mode::Bypass && no_bypass = Mode::Default
@@ -950,6 +954,10 @@ test "settings: rules add up, the mode is the last set, bypass can be disabled"
   assert! \-> (bad.broken.clone ()).is_some_and (\b -> b.contains "x is not JSON")
   assert_eq! \-> kind (decide (&bad) "ls") \-> "deny"
   gone = policy_of (&[(.to_string "y", Err (.to_string "permission denied"))]) None
+  off = policy_of (&[file "t" "{{\"permissions\":{{\"deny\":[\"Bash\",\"Bash(*)\",\"Bash(rm *)\"],\"ask\":[\"Bash\"]}}}}"]) None
+  assert_eq! \-> (off.deny.len (), off.ask.len ()) \-> (1, 1)
+  assert_eq! \-> kind (decide (&off) "rm x") \-> "deny"
+  assert_eq! \-> kind (decide (&off) "ls") \-> "ask"
   assert! \-> (gone.broken.clone ()).is_some_and (\b -> b.contains "y could not be read (permission denied)")
 
 test "the mode from Claude Code's command line, and the settings paths"

@@ -194,7 +194,10 @@ before the credential guard, and once more to the command the guard rewrote:
   `.claude/settings.json` and `.claude/settings.local.json` (the project is
   `CLAUDE_PROJECT_DIR`, else the server's directory), and
   `/etc/claude-code/managed-settings.json`, read afresh for each command. A settings file
-  that cannot be read or is not JSON refuses every command (fail closed).
+  that cannot be read or is not JSON refuses every command (fail closed). A deny rule
+  on the whole tool (`Bash`, `Bash()`, `Bash(*)`) is how the built-in Bash tool is
+  switched off when vrun takes it over, so it denies no command here; to deny every
+  command, deny `mcp__vrun__run`.
 - **The mode.** The mode the session is in for this call, else `VRUN_PERMISSION_MODE`,
   else the `--permission-mode` (or `--dangerously-skip-permissions`) of the Claude Code
   process that started the server, else `defaultMode` from the settings;
@@ -246,6 +249,7 @@ Where it differs from the Bash tool:
 5. Deny and ask rules see the command as written and as the guard rewrote it
    (`cat a` → `vctx read a`); allow rules see what runs.
 6. A broken settings file refuses everything, where Claude Code reports it and goes on.
+7. A deny rule on the whole Bash tool denies nothing here (see "Where from").
 
 ## Measured
 
