@@ -7,6 +7,16 @@
   a `systemd-run --user --scope` in agents.slice under MemoryMax (default 8G) with no
   swap, and is answered through the filter the hook would pick.
 
+## 0.2.0
+
+### Features
+
+- feat: vrun mcp, an MCP server with run, jobs, wait, output and kill (#4) (224b149)
+
+### Fixes and other changes
+
+- test: gate .vlt line coverage with id_vcov at 97% (97.7% measured) (#3) (ada611c)
+
 ## 0.1.0
 
 First release.
