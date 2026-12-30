@@ -6,6 +6,13 @@
   `kill`. Each command is judged by `vctx hook pre-tool-use` first (fail closed), runs in
   a `systemd-run --user --scope` in agents.slice under MemoryMax (default 8G) with no
   swap, and is answered through the filter the hook would pick.
+- `vrun mcp` applies the session's Claude Code Bash permission rules (allow, ask, deny from
+  every settings layer, and the permission mode) to each `run`: deny and ask refuse, see
+  the README for where it differs from the Bash tool (#5).
+- `vrun mcp` stops a job whose raw output passes 64 MB and cuts the file, reads at most
+  64 MB of one, and deletes the raw files of background jobs nobody read at exit (#6).
+- `vrun mcp` runs in a delegated systemd scope of its own and gives each command a cgroup
+  with its memory cap there, instead of a scope per command; first polls are 1 ms apart.
 
 ## 0.2.0
 
