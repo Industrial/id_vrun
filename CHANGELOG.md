@@ -8,6 +8,8 @@
 - `vrun mcp` sees the permission mode the session is in for each call: `vrun hook
   pre-tool-use` on `mcp__vrun__run` leaves it under `$XDG_RUNTIME_DIR/vrun/modes`, named
   by the call's tool-use id, which the server gets in `_meta` (#9).
+- `vrun mcp` reads a deny rule on the whole Bash tool (`Bash`, `Bash()`, `Bash(*)`) as the
+  switch that hands the shell to vrun, not as denying every command (#13).
 
 - `vrun mcp`: an MCP server on stdio with the tools `run`, `jobs`, `wait`, `output` and
   `kill`. Each command is judged by `vctx hook pre-tool-use` first (fail closed), runs in
@@ -20,6 +22,12 @@
   64 MB of one, and deletes the raw files of background jobs nobody read at exit (#6).
 - `vrun mcp` runs in a delegated systemd scope of its own and gives each command a cgroup
   with its memory cap there, instead of a scope per command; first polls are 1 ms apart.
+
+## 0.4.0
+
+### Features
+
+- feat(mcp): ask through MCP elicitation, and see the live permission mode (#9, #10) (#13) (61b8429)
 
 ## 0.3.0
 
