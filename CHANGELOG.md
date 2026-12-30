@@ -14,6 +14,12 @@
 - `vrun mcp` runs in a delegated systemd scope of its own and gives each command a cgroup
   with its memory cap there, instead of a scope per command; first polls are 1 ms apart.
 
+## 0.3.0
+
+### Features
+
+- feat(mcp): permission rules, raw-file cap, per-job cgroups (#5, #6) (#8) (7a0819c)
+
 ## 0.2.0
 
 ### Features
