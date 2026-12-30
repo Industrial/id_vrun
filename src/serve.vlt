@@ -18,7 +18,9 @@ import serde_json::{Map, Value}
 import id_effect::{Effect, Never, Schedule, Stream, succeed}
 
 import crate::jobs::{Answer, Ask, GRACE, Job, Jobs, MAX_TIMEOUT, DEFAULT_TIMEOUT, asked, ended_at, err_answer, failed, found, kind_for, listing, numbered, ok_answer, pause, report, reported, running, running_line, scoped, so_far, stopped_for, tail_of}
+import crate::perms::{Policy, decide, refusal, stopped}
 import crate::ports::{Ended, Judged, Launch, Ports, Spawned}
+import crate::spill::FILE_BYTES
 
 -- What one server holds: the capabilities, its working directory, its jobs.
 @derive Clone
@@ -40,25 +42,41 @@ lock srv = srv.jobs.lock ().unwrap_or_else PoisonError::into_inner
 job_in : &Server -> u32 -> Option Job
 job_in srv id = found (&(lock srv)) id
 
--- Judge the command, then start it: the job's number, or why not.
+-- Judge the command, then start it: the job's number, or why not. The
+-- session's deny and ask rules see the command as asked; the credential guard
+-- judges it next; then the whole set of rules judges what will run (the
+-- guard's rewrite, if any), as Claude Code judges a hook's updatedInput.
 begin : Server -> Ask -> Effect (Result u32 Answer) Never
 begin srv ask =
-  guard = Arc::clone (&srv.ports.guard)
-  (guard.judge (ask.command.clone ()) (ask.cwd.clone ())).flat_map (move \j -> launched srv ask j)
+  rules = Arc::clone (&srv.ports.rules)
+  (rules.load ()).flat_map (move \policy -> permitted srv ask policy)
 
-launched : Server -> Ask -> Judged -> Effect (Result u32 Answer) Never
-launched srv ask judged =
+permitted : Server -> Ask -> Policy -> Effect (Result u32 Answer) Never
+permitted srv ask policy =
+  | refusal (&(stopped (&policy) (&ask.command))) is Some why = succeed (Err (err_answer "refused: {why}"))
+  | _                                                         =
+    guard = Arc::clone (&srv.ports.guard)
+    (guard.judge (ask.command.clone ()) (ask.cwd.clone ())).flat_map (move \j -> launched srv ask policy j)
+
+launched : Server -> Ask -> Policy -> Judged -> Effect (Result u32 Answer) Never
+launched srv ask policy judged =
   | judged is Judged::Refused why     = succeed (Err (err_answer "refused: {why}"))
   | judged is Judged::Allowed command =
-    id     = numbered (&mut (lock (&srv)))
-    launch = Launch {
-      argv = scoped (&ask.memory) (&command),
-      cwd = ask.cwd.clone (),
-      tag = "{id}",
-    }
-    procs = Arc::clone (&srv.ports.procs)
-    clock = Arc::clone (&srv.ports.clock)
-    (procs.spawn launch).flat_map (move \s -> (clock.now ()).map (move \t -> enrolled srv ask.background command id s t))
+    | refusal (&(decide (&policy) (&command))) is Some why = succeed (Err (err_answer "refused: {why}"))
+    | _                                                    = spawning srv ask (command.clone ())
+
+spawning : Server -> Ask -> String -> Effect (Result u32 Answer) Never
+spawning srv ask command =
+  id     = numbered (&mut (lock (&srv)))
+  launch = Launch {
+    argv = scoped (&ask.memory) (&command),
+    cwd = ask.cwd.clone (),
+    tag = "{id}",
+    memory = ask.memory.clone (),
+  }
+  procs = Arc::clone (&srv.ports.procs)
+  clock = Arc::clone (&srv.ports.clock)
+  (procs.spawn launch).flat_map (move \s -> (clock.now ()).map (move \t -> enrolled srv ask.background command id s t))
 
 enrolled : Server -> bool -> String -> u32 -> Result Spawned String -> u64 -> Result u32 Answer
 enrolled srv background command id spawned now =
@@ -167,6 +185,48 @@ stop_all srv =
   procs = Arc::clone (&srv.ports.procs)
   (Stream::from_iterable pids).run_for_each (move \pid -> procs.signal pid libc::SIGTERM)
 
+-- How often the patrol looks at the raw files of running jobs, in ms.
+pub const PATROL : u64 = 200
+
+-- A command writes straight into its raw file, so nothing on the way caps it:
+-- the patrol does. Every PATROL ms each running job's file is measured, and a
+-- job whose file is past FILE_BYTES is stopped as a timeout would be. It runs
+-- for as long as the server does (the host interrupts it).
+pub patrol : Server -> Effect () Never
+patrol srv =
+  rounds = Effect::repeat (move \-> round (srv.clone ())) ((Schedule::forever ()).while_input (\more -> *more))
+  rounds.map (\_ -> ())
+
+-- One round of the patrol, then its pause: always true, to go on.
+pub round : Server -> Effect bool Never
+round srv =
+  jobs  = running (&(lock (&srv)))
+  later = srv.clone ()
+  clock = Arc::clone (&srv.ports.clock)
+  checks = (Stream::from_iterable jobs).run_for_each (move \j -> capped (later.clone ()) j)
+  checks.flat_map (move \_ -> (clock.sleep PATROL).map (\_ -> true))
+
+capped : Server -> Job -> Effect () Never
+capped srv job =
+  procs = Arc::clone (&srv.ports.procs)
+  (procs.size (job.log.clone ())).flat_map (move \bytes -> over srv job bytes)
+
+-- Past the cap: the job is stopped, then its file is cut back to the cap (it
+-- grew for up to PATROL ms more).
+over : Server -> Job -> u64 -> Effect () Never
+over srv job bytes =
+  procs = Arc::clone (&srv.ports.procs)
+  | bytes > FILE_BYTES = (stop srv job.id "raw output over {FILE_BYTES / 1048576} MB").flat_map (move \_ -> procs.trim job.log FILE_BYTES)
+  | _                  = succeed (())
+
+-- At exit, the raw files of jobs whose report nobody read go: nobody can ask
+-- `vrun mcp` for them any more, and retention would keep them for days.
+pub unread : Server -> Effect () Never
+unread srv =
+  logs  = (((lock (&srv)).all.iter ().filter (\j -> j.shown.is_none ())).map (\j -> j.log.clone ())).collect () : Vec String
+  procs = Arc::clone (&srv.ports.procs)
+  (Stream::from_iterable logs).run_for_each (move \log -> procs.forget log)
+
 id_arg : &Value -> Option u32
 id_arg args = ((args.get "id").and_then (\v -> v.as_u64 ())).and_then (\n -> (u32::try_from n).ok ())
 
@@ -252,7 +312,7 @@ pub const PROTOCOL : &str = "2025-06-18"
 
 pub const MAX_MESSAGE_BYTES : usize = 4194304
 
-pub const INSTRUCTIONS : &str = "vrun runs shell commands (bash -c) for an agent. `run` answers the output with the noise left out (progress, passes, repeats; every error, warning and summary kept), and the raw output's path whenever something was left out. A command that exits 0 gets no status line; any other gets `exit N` and its duration. Every command is first judged by the vctx credential guard (a refusal is final), then runs in its own systemd scope capped at memory_max (default 8G, no swap), so it cannot take the host down. background: true returns a job number at once; `wait`, `output`, `kill` and `jobs` handle it. Do not pipe into tail, head or grep to trim output: vrun already does, and the raw file has the rest."
+pub const INSTRUCTIONS : &str = "vrun runs shell commands (bash -c) for an agent. `run` answers the output with the noise left out (progress, passes, repeats; every error, warning and summary kept), and the raw output's path whenever something was left out. A command that exits 0 gets no status line; any other gets `exit N` and its duration. Every command is first judged by this session's Bash permission rules and the vctx credential guard (a denial is final; an `ask` refusal means: get the user's approval first), then runs in its own systemd scope capped at memory_max (default 8G, no swap), so it cannot take the host down. background: true returns a job number at once; `wait`, `output`, `kill` and `jobs` handle it. Do not pipe into tail, head or grep to trim output: vrun already does, and the raw file has the rest."
 
 pair : &str -> Value -> (String, Value)
 pair k v = (k.to_string (), v)
@@ -289,7 +349,7 @@ pub definitions : Vec Value
 definitions =
   id = prop "id" "integer" "the job number run gave"
   [
-    tool_def "run" "Run a shell command (bash -c) and answer its output, folded: progress and passes left out and counted, errors, warnings and summaries kept, output over 16 KB cut to head, key lines and tail. The raw output's path is named whenever anything was left out. A status line (exit N, duration) only when the command did not exit 0. Judged by the vctx credential guard first; runs in a systemd scope capped at memory_max with no swap." ([prop "command" "string" "the shell command", prop "cwd" "string" "the directory to run in (default: the server's; relative paths are below it)", prop "timeout_s" "integer" "kill it after this many seconds (default 120, at most 600; not for background)", prop "background" "boolean" "start it and answer a job number at once (default false)", prop "memory_max" "string" "the scope's MemoryMax, like 512M, 8G or 50% (default 8G)"].to_vec ()) (["command"].to_vec ()) false,
+    tool_def "run" "Run a shell command (bash -c) and answer its output, folded: progress and passes left out and counted, errors, warnings and summaries kept, output over 16 KB cut to head, key lines and tail. The raw output's path is named whenever anything was left out. A status line (exit N, duration) only when the command did not exit 0. Judged first by the session's Bash permission rules and the vctx credential guard; runs in a systemd scope capped at memory_max with no swap." ([prop "command" "string" "the shell command", prop "cwd" "string" "the directory to run in (default: the server's; relative paths are below it)", prop "timeout_s" "integer" "kill it after this many seconds (default 120, at most 600; not for background)", prop "background" "boolean" "start it and answer a job number at once (default false)", prop "memory_max" "string" "the scope's MemoryMax, like 512M, 8G or 50% (default 8G)"].to_vec ()) (["command"].to_vec ()) false,
     tool_def "jobs" "The background jobs: number, state (running, exit N, signal N), seconds, command." (Vec::new ()) (Vec::new ()) true,
     tool_def "wait" "Wait for a job to end, up to timeout_s, then answer its report (as run does), or that it still runs." ([id.clone (), prop "timeout_s" "integer" "the longest wait in seconds (default 120, at most 600)"].to_vec ()) (["id"].to_vec ()) true,
     tool_def "output" "What a job printed: so far (folded, or the last `tail` lines) while it runs, its report once it ended." ([id.clone (), prop "tail" "integer" "only the last this many lines"].to_vec ()) (["id"].to_vec ()) true,
@@ -355,7 +415,10 @@ import std::sync::atomic::{AtomicU64, Ordering}
 import id_effect::{Exit, run_test, sync}
 
 @cfg test
-import crate::ports::{Clock, Guard, Procs}
+import crate::perms::{Mode, open_policy}
+
+@cfg test
+import crate::ports::{Clock, Guard, Procs, Rules}
 
 @cfg test
 data FakeGuard = FakeGuard
@@ -466,6 +529,28 @@ instance Procs FakeProcs
   forget it log =
     (it.forgot.lock ().unwrap_or_else PoisonError::into_inner).push log
     succeed (())
+  size : &Self -> String -> Effect u64 Never
+  size it log =
+    held = it.procs.lock ().unwrap_or_else PoisonError::into_inner
+    tag  = (log.trim_start_matches "/raw/").trim_end_matches ".log"
+    out  = ((held.values ()).find (\p -> p.launch.tag == tag)).map_or (String::new ()) (\p -> p.script.output.clone ())
+    -- A script whose output starts with HUGE has written more than the cap.
+    | out.starts_with "HUGE" = succeed (FILE_BYTES + 1)
+    | _                      = succeed ((u64::try_from (out.len ())).unwrap_or_default ())
+  trim : &Self -> String -> u64 -> Effect () Never
+  trim it log _most =
+    (it.forgot.lock ().unwrap_or_else PoisonError::into_inner).push "trim {log}"
+    succeed (())
+
+-- Rules that are a fixed policy.
+@cfg test
+data FakeRules
+  policy Policy
+
+@cfg test
+instance Rules FakeRules
+  load : &Self -> Effect Policy Never
+  load it = succeed (it.policy.clone ())
 
 @cfg test
 data World
@@ -486,7 +571,11 @@ script output exit takes stubborn = Script {
 
 @cfg test
 world : Vec (&str, Script) -> World
-world scripts =
+world scripts = world_with scripts (open_policy Mode::Bypass)
+
+@cfg test
+world_with : Vec (&str, Script) -> Policy -> World
+world_with scripts policy =
   ms      = Arc::new (AtomicU64::new 0)
   procs   = Arc::new (Mutex::new (HashMap::new ()))
   signals = Arc::new (Mutex::new (Vec::new ()))
@@ -503,6 +592,9 @@ world scripts =
     procs = Arc::new fake,
     clock = Arc::new (FakeClock {
       ms = Arc::clone (&ms),
+    }),
+    rules = Arc::new (FakeRules {
+      policy,
     }),
   }
   World {
@@ -611,6 +703,52 @@ test "the server going away stops what still runs"
   _c = tool (&w) "wait" (serde_json::json!({"id": 2}))
   ran (stop_all (w.srv.clone ()))
   assert_eq! \-> (w.signals.lock ().unwrap_or_else PoisonError::into_inner).clone () \-> [(1000, 15)].to_vec ()
+  ran (unread (w.srv.clone ()))
+  assert_eq! \-> (w.forgot.lock ().unwrap_or_else PoisonError::into_inner).clone () \-> [.to_string "/raw/2.log", .to_string "/raw/1.log"].to_vec ()
+
+@cfg test
+rules_of : &[&str] -> &[&str] -> &[&str] -> Mode -> Policy
+rules_of allow ask deny mode =
+  files = [(.to_string "s.json", Ok (serde_json::json!({"permissions": {"allow": allow, "ask": ask, "deny": deny}}).to_string ()))].to_vec ()
+  crate::perms::policy_of (&files) (Some mode)
+
+@cfg test
+spawned_count : &World -> usize
+spawned_count w = (w.procs.lock ().unwrap_or_else PoisonError::into_inner).len ()
+
+test "run: the session's permission rules, before and after the guard"
+  p = rules_of (&["Bash(cargo *)", "Bash(vctx read *)"]) (&["Bash(rm *)"]) (&["Bash(git push *)", "Bash(vctx read secret)"]) Mode::Default
+  w = world_with (Vec::new ()) p
+  d = tool (&w) "run" (serde_json::json!({"command": "cd x && git push -f"}))
+  assert_eq! \-> (d.text.as_str (), d.error) \-> ("refused: denied by Bash(git push *) in s.json: `git push -f`", true)
+  a = tool (&w) "run" (serde_json::json!({"command": "rm -rf x"}))
+  assert! \-> a.error && a.text.starts_with "refused: `rm -rf x` needs the user's approval (Bash(rm *) in s.json asks)" \-> "{a.text}"
+  u = tool (&w) "run" (serde_json::json!({"command": "make"}))
+  assert! \-> u.error && u.text.contains "no allow rule matches it; mode default" \-> "{u.text}"
+  r = tool (&w) "run" (serde_json::json!({"command": "cat secret"}))
+  assert! \-> r.error && r.text.contains "Bash(vctx read secret)" \-> "{r.text}"
+  assert_eq! \-> spawned_count (&w) \-> 0
+  ok = tool (&w) "run" (serde_json::json!({"command": "cargo test && cat a"}))
+  assert! \-> !ok.error \-> "{ok.text}"
+  assert_eq! \-> spawned_count (&w) \-> 1
+
+test "run: in bypassPermissions only deny and ask rules stop a command"
+  p = rules_of (&[]) (&["Bash(git push *)"]) (&["Bash(curl *)"]) Mode::Bypass
+  w = world_with (Vec::new ()) p
+  assert! \-> !(tool (&w) "run" (serde_json::json!({"command": "make && ./x"}))).error
+  assert! \-> (tool (&w) "run" (serde_json::json!({"command": "git push"}))).text.contains "needs the user's approval"
+  assert! \-> (tool (&w) "run" (serde_json::json!({"command": "echo $(curl x)"}))).text.starts_with "refused: denied by Bash(curl *)"
+
+test "the patrol stops a job whose raw file passed the cap, and only that one"
+  w = world ([("yes", script "HUGE\n" 0 10000000 false), ("sleep 99", script "z\n" 0 10000000 false)].to_vec ())
+  _a = tool (&w) "run" (serde_json::json!({"command": "yes", "background": true}))
+  _b = tool (&w) "run" (serde_json::json!({"command": "sleep 99", "background": true}))
+  assert! \-> ran (round (w.srv.clone ()))
+  assert_eq! \-> (w.signals.lock ().unwrap_or_else PoisonError::into_inner).clone () \-> [(1000, 15)].to_vec ()
+  j = tool (&w) "wait" (serde_json::json!({"id": 1}))
+  assert! \-> j.error && j.text.starts_with "raw output over 64 MB; killed by signal 15" \-> "{j.text}"
+  assert_eq! \-> (w.forgot.lock ().unwrap_or_else PoisonError::into_inner).clone () \-> [.to_string "/raw/1.log", .to_string "trim /raw/1.log"].to_vec ()
+  assert! \-> (tool (&w) "jobs" (serde_json::json!({}))).text.contains "2 running"
 
 @cfg test
 said : Incoming -> Value

@@ -158,9 +158,20 @@ no longer than the Bash tool's `Exit code N`; a timeout or a kill says so
 (`timed out after 120s; killed by signal 15`). `timeout_s` is 120 unless asked, 600 at
 most, as for Bash. With nothing left out the raw file is deleted: the answer is all of it.
 
-**Memory.** Every command runs as
-`systemd-run --user --scope -q --slice=agents.slice -p MemoryMax=<memory_max> -p MemorySwapMax=0 -- bash -c …`
-(default 8G), so one command cannot take the host's memory. Without systemd-run nothing runs.
+**Memory.** Every command runs under a memory cap (`memory_max`, default 8G) with no swap,
+and an OOM kill takes the whole command, so one command cannot take the host's memory.
+`vrun mcp` first starts itself again in a systemd scope of its own,
+`systemd-run --user --scope -q --slice=agents.slice -p Delegate=yes`, and gives each
+command a cgroup in it (`memory.max`, `memory.swap.max=0`, `memory.oom.group=1`), so no
+command waits for systemd to make a scope (17 to 26 ms each). Where that scope cannot be
+made (no user systemd, or `VRUN_NO_CAGE=1`), or a command's cgroup cannot, the command runs
+as `systemd-run --user --scope -q --slice=agents.slice -p MemoryMax=<memory_max> -p MemorySwapMax=0 -- bash -c …`
+instead. Without systemd-run nothing runs.
+
+**Raw files.** Every 200 ms the server looks at the raw file of each running job: one
+past 64 MB is stopped (`raw output over 64 MB; killed by signal 15`) and its file cut to
+64 MB. Reading a raw file reads at most 64 MB of it. When the server exits, the raw file
+of every background job whose output nobody asked for (`wait`, `output`) is deleted.
 
 **Credentials.** Before a command runs, `vctx hook pre-tool-use --rewrite` judges it as if
 it were a Bash call (same payload, same policy, same rewrites; `cat a` runs as
@@ -172,26 +183,53 @@ JSON refuses the call: it fails closed. A refusal is an error result naming the 
 background job never stalls on a full pipe. When stdin closes, every job still running
 gets SIGTERM, and calls still waiting are answered before the server exits.
 
-### Permissions: why Bash cannot simply be retired yet
+### Permissions
 
-Claude Code's permission rules match Bash calls by their command text
-(`Bash(git push *)`), one simple command at a time. For an MCP tool they match only
-the tool's name (`mcp__vrun__run`): the arguments are invisible to them. Allowing
-`mcp__vrun__run` therefore allows every command, and every deny or ask rule on Bash
-stops applying. The vctx guard covers credentials, not "never `git push --force`".
+Claude Code's permission rules match an MCP tool by its name only (`mcp__vrun__run`):
+the command is invisible to them. So `run` applies the session's Bash rules itself,
+before the credential guard, and once more to the command the guard rewrote:
 
-So retiring Bash needs a permission story of its own. The design this server is built
-for (not done here, and no settings are changed by it):
+- **Where from.** `permissions.allow`, `ask` and `deny` entries of the form `Bash`,
+  `Bash(…)` from `~/.claude/settings.json` (or `$CLAUDE_CONFIG_DIR`), the project's
+  `.claude/settings.json` and `.claude/settings.local.json` (the project is
+  `CLAUDE_PROJECT_DIR`, else the server's directory), and
+  `/etc/claude-code/managed-settings.json`, read afresh for each command. A settings file
+  that cannot be read or is not JSON refuses every command (fail closed).
+- **The mode.** `VRUN_PERMISSION_MODE`, else the `--permission-mode` (or
+  `--dangerously-skip-permissions`) of the Claude Code process that started the server,
+  else `defaultMode` from the settings; `disableBypassPermissionsMode: "disable"` turns
+  bypass off.
+- **Matching, as Claude Code documents it.** `*` matches any text anywhere; a trailing
+  ` *` (or `:*`) also matches the bare command (`Bash(ls *)` matches `ls`, not `lsof`;
+  `Bash(ls*)` matches both). The command is split at `&&`, `||`, `;`, `|`, `|&`, `&` and
+  newlines, into `$(…)`, backticks and subshells; `timeout`, `time`, `nice`, `nohup`,
+  `stdbuf`, `command`, `builtin`, `noglob` and a flagless `xargs` are taken off, and so are
+  leading `VAR=value` assignments (for allow only the known-safe ones). Deny beats ask
+  beats allow. A deny or ask rule stops a command when any part matches; allow needs
+  every part. A command that cannot be split (an open quote, a here-document) is matched
+  whole for deny and ask and is never allowed part by part.
+- **What happens.** Deny refuses (`refused: denied by Bash(git push *) in …`). Ask
+  refuses with "needs the user's approval": MCP cannot prompt, so the agent asks the user
+  or runs that command with the Bash tool, which prompts. A command no rule allows runs
+  in bypassPermissions; is refused in dontAsk; and in default, acceptEdits, plan and auto
+  is refused as an ask, unless it is a read-only command Claude Code runs without asking
+  (`ls`, `cat`, `grep`, `find` without `-exec`/`-delete`, `git status`/`log`/`diff`/`show`,
+  …, without a redirection or a path outside the directory; acceptEdits adds `mkdir`,
+  `touch`, `mv`, `cp`).
 
-1. **Rules move into vrun.** A rules file (allow, ask, deny; the same `Bash(…)` patterns,
-   so existing settings can be copied) is read by `vrun mcp` and matched against each
-   simple command with the hook's own `split`, as Claude Code does. Deny refuses.
-2. **Ask goes back to the human.** MCP elicitation (`elicitation/create`) asks the user
-   to approve one command; a client without elicitation gets a refusal that says which
-   rule asked, so the agent can fall back to Bash for that one command.
-3. **Until then, Bash stays.** `mcp__vrun__run` is allowed only where Bash is allowed
-   whole (sandboxed or bypass sessions); everywhere else Bash and its rules stay, and
-   the vrun hook keeps folding its output.
+Where it differs from the Bash tool:
+
+1. An ask rule refuses even in bypassPermissions (Claude Code prompts for ask rules in
+   every mode); there is no prompt, only a refusal that says so.
+2. The mode is read when the server starts. A mode changed later in the session
+   (shift+tab) is not seen unless `VRUN_PERMISSION_MODE` is set.
+3. auto mode's classifier is not run: what no rule allows is refused as an ask.
+4. The read-only list and the safe environment variables are an approximation of
+   Claude Code's (which is not published in full); the paths of redirections are not
+   checked, any redirection makes a command not read-only.
+5. Deny and ask rules see the command as written and as the guard rewrote it
+   (`cat a` → `vctx read a`); allow rules see what runs.
+6. A broken settings file refuses everything, where Claude Code reports it and goes on.
 
 ## Measured
 
@@ -229,18 +267,32 @@ shape it rewrites: of the 8,219 that name a program with a filter, 95% were pipe
 `grep`, `tail` or `head`, or redirected, and those pass through untouched. Agents used to
 trimming output themselves have to be told that they no longer need to.
 
-`vrun mcp`'s `run` against the Bash tool, 2026-12-30, bytes of the text the agent reads
-(Bash: the output, plus its `Exit code N` line when the command failed):
+`vrun mcp`'s `run` against the Bash tool, 2026-12-30, 7 runs each, median. Bytes: the
+text the agent reads (Bash: the output, plus its `Exit code N` line when the command
+failed). ms, server side: Bash = the vctx hook plus `bash -c 'source <shell snapshot>;
+eval CMD'`, as the Bash tool runs it; `run` = request written to a warm server to its
+answer read (rules, guard, cgroup, command, filter).
 
-| Command | Bash | `run` | saved |
-|---|---:|---:|---:|
-| `cargo test` (1 of 61 fails) | 3040 | 1349 | 55% |
-| `git log -20` (dotfiles, 17.7 KB) | 17701 | 12814 | 27% (over the cap) |
-| `nix build` (builder fails) | 507 | 501 | 1% |
-| `ls -la` (16.7 KB) | 16706 | 12087 | 27% (over the cap) |
-| `cargo test` (60 pass) | 2145 | 460 | 78% |
+| Command | exit | Bash bytes | `run` bytes | Bash ms | `run` ms |
+|---|---:|---:|---:|---:|---:|
+| `cargo test` (1 of 61 fails) | 101 | 3652 | 1347 | 33 | 54 |
+| `git log -20` (dotfiles) | 0 | 17701 | 12814 | 11 | 35 |
+| `nix build` (builder fails) | 1 | 507 | 501 | 107 | 123 |
+| `ls -la` (16.7 KB) | 0 | 16706 | 12087 | 13 | 33 |
+| `cargo test` (60 pass) | 0 | 2145 | 460 | 30 | 53 |
+| `git status` | 0 | 577 | 576 | 42 | 60 |
+| `echo hello` | 0 | 6 | 5 | 8 | 21 |
+| `git show --stat HEAD` | 0 | 1087 | 1086 | 13 | 32 |
+| `cargo build` (fresh) | 0 | 72 | 71 | 23 | 53 |
+| `git diff --stat HEAD~5` | 0 | 970 | 969 | 23 | 41 |
 
-A call (guard, scope, `true`, the server started from cold) takes 40 to 50 ms.
+`run` never prints more. On the server side it costs 13 to 30 ms more per call: the rules
+(about 3 ms), the bash it runs the command in, and polling. Claude Code's own cost per
+call is larger and goes the other way: in this machine's session transcripts the fastest
+tenth of Bash calls took 106 ms from call to result (`echo`: 82 ms), of MCP calls 27 ms
+(`mcp__vctx__read`), about 70 ms against 25 ms on top of the command. A `run` call is so
+about 15 to 30 ms faster end to end than the same Bash call. Before the per-job cgroups,
+the scope systemd made for each command added another 17 to 26 ms.
 
 ## Development
 
