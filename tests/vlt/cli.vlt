@@ -280,3 +280,68 @@ test "the hook says nothing when vrun is not on PATH"
   o = (c.output ()).expect "vrun runs"
   assert_eq! \-> (o.status.code (), out (&o)) \-> (Some 0, String::new ())
   gone "nopath"
+
+-- `vrun mcp` with stand-ins on PATH: a vctx that refuses what says FORBIDDEN
+-- and allows the rest, and a systemd-run that runs what follows its `--`.
+stand_ins : &str -> PathBuf
+stand_ins tag =
+  dir = (std::env::temp_dir ()).join (format! \-> "vrun-cli-bin-{tag}-{std::process::id ()}")
+  (std::fs::create_dir_all (&dir)).expect "a bin directory"
+  vctx  = "#!/bin/sh\nif grep -q FORBIDDEN; then printf '%s' '{{\"hookSpecificOutput\":{{\"hookEventName\":\"PreToolUse\",\"permissionDecision\":\"deny\",\"permissionDecisionReason\":\"a credential\"}}}}'; fi\n"
+  scope = "#!/bin/sh\nwhile [ \"$1\" != -- ]; do shift; done\nshift\nexec \"$@\"\n"
+  mut it = [("vctx", vctx), ("systemd-run", scope)].into_iter ()
+  loop
+    Some (name, body) = it.next () else break
+    path = dir.join name
+    (std::fs::write (&path) body).expect "written"
+    (std::fs::set_permissions (&path) (std::os::unix::fs::PermissionsExt::from_mode 0o755)).expect "executable"
+  dir
+
+-- The answers of `vrun mcp` to `requests`, on a PATH of `path`.
+mcp_answers : &str -> String -> &str -> Vec serde_json::Value
+mcp_answers tag path requests =
+  mut c = command tag VRUN
+  c.env "PATH" path
+  c.arg "mcp"
+  c.stdin (Stdio::piped ())
+  c.stdout (Stdio::piped ())
+  mut child = (c.spawn ()).expect "vrun mcp runs"
+  mut input = (child.stdin.take ()).expect "stdin"
+  (std::io::Write::write_all (&mut input) (requests.as_bytes ())).expect "written"
+  drop input
+  o = (child.wait_with_output ()).expect "vrun mcp ends"
+  assert! \-> o.status.success ()
+  text = out (&o)
+  ((text.lines ()).map (\l -> (serde_json::from_str l).expect "json")).collect ()
+
+text_of : &[serde_json::Value] -> u64 -> String
+text_of answers id =
+  found = (answers.iter ().find (\a -> a["id"] == id)).expect "an answer"
+  ((found["result"]["content"][0]["text"].as_str ()).unwrap_or "").to_string ()
+
+call_line : u64 -> &str -> String
+call_line id arguments = "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"method\":\"tools/call\",\"params\":{{\"name\":\"run\",\"arguments\":{arguments}}}}}\n"
+
+test "vrun mcp: the guard refuses, a command runs in the scope, every call is answered before it exits"
+  bin      = stand_ins "mcp"
+  vrun_dir = ((std::path::Path::new VRUN).parent ()).expect "a directory"
+  rest     = (std::env::var "PATH").unwrap_or_default ()
+  path     = format! \-> "{bin.display ()}:{vrun_dir.display ()}:{rest}"
+  head     = "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{{}}}}\n{{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}}\n"
+  requests = [head.to_string (), call_line 2 "{{\"command\":\"echo FORBIDDEN\"}}", call_line 3 "{{\"command\":\"echo one; echo two >&2; exit 4\"}}", call_line 4 "{{\"command\":\"sleep 60\",\"background\":true}}"].concat ()
+  since    = Instant::now ()
+  answers  = mcp_answers "mcp" path (&requests)
+  assert_eq! \-> answers.len () \-> 4
+  assert_eq! \-> answers[0]["result"]["serverInfo"]["name"] \-> "vrun"
+  assert_eq! \-> text_of (&answers) 2 \-> "refused: a credential"
+  assert_eq! \-> text_of (&answers) 3 \-> "exit 4\none\ntwo\n"
+  assert! \-> (text_of (&answers) 4).starts_with "job " \-> "{text_of (&answers) 4}"
+  assert! \-> since.elapsed () < Duration::from_secs 30
+  (std::fs::remove_dir_all (&bin)).ok ()
+  gone "mcp"
+
+test "vrun mcp without vctx refuses everything"
+  answers = mcp_answers "novctx" (.to_string "/nothing/here") (&call_line 1 "{{\"command\":\"true\"}}")
+  assert_eq! \-> answers[0]["result"]["isError"] \-> true
+  assert! \-> (text_of (&answers) 1).contains "fail closed" \-> "{text_of (&answers) 1}"
+  gone "novctx"

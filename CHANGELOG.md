@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- `vrun mcp`: an MCP server on stdio with the tools `run`, `jobs`, `wait`, `output` and
+  `kill`. Each command is judged by `vctx hook pre-tool-use` first (fail closed), runs in
+  a `systemd-run --user --scope` in agents.slice under MemoryMax (default 8G) with no
+  swap, and is answered through the filter the hook would pick.
+
 ## 0.1.0
 
 First release.

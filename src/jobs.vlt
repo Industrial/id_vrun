@@ -1,0 +1,425 @@
+-- `vrun mcp`'s decisions, all pure: what a `run` call asks for, how a command
+-- is wrapped so it cannot take the host's memory, which filter its output
+-- gets, what the credential guard's answer means, and what each job reports.
+
+import serde_json::{Map, Value}
+
+import crate::command::{Role, role, split}
+import crate::engine::{engine, feed, finish, referred}
+import crate::noise::Kind
+import crate::ports::{Ended, Judged}
+
+-- The Bash tool's limits: two minutes unless asked, ten at most.
+pub const DEFAULT_TIMEOUT : u64 = 120
+pub const MAX_TIMEOUT : u64 = 600
+
+-- One command may take this much memory, and no swap.
+pub const MEMORY : &str = "8G"
+
+-- A `kill` waits this long after SIGTERM before SIGKILL.
+pub const GRACE : u64 = 2000
+
+-- The longest command `jobs` shows of each job.
+pub const SHOWN : usize = 60
+
+-- What a `run` call asks for. `timeout` is in milliseconds.
+@derive Debug Clone PartialEq Eq
+pub data Ask
+  pub command    String
+  pub cwd        String
+  pub timeout    u64
+  pub background bool
+  pub memory     String
+
+str_of : &Value -> &str -> Option String
+str_of args key = ((args.get key).and_then (\v -> v.as_str ())).map (\s -> s.to_string ())
+
+-- The arguments of a `run` call, `here` the server's directory.
+pub asked : &Value -> &str -> Result Ask String
+asked args here =
+  command    = (str_of args "command").unwrap_or_default ()
+  dir        = (str_of args "cwd").unwrap_or_default ()
+  secs       = ((args.get "timeout_s").and_then (\v -> v.as_u64 ())).unwrap_or DEFAULT_TIMEOUT
+  memory     = (str_of args "memory_max").unwrap_or (MEMORY.to_string ())
+  background = ((args.get "background").and_then (\v -> v.as_bool ())).unwrap_or false
+  | command.trim ().is_empty ()       = Err (.to_string "run needs a command")
+  | secs == 0 || secs > MAX_TIMEOUT  = Err "timeout_s is 1 to {MAX_TIMEOUT}"
+  | !(memory_ok (&memory))           = Err "memory_max {memory}: a size like 512M or 8G, a share like 50%, or infinity"
+  | _                                = Ok (Ask {
+    command,
+    cwd = joined here (&dir),
+    timeout = secs * 1000,
+    background,
+    memory,
+  })
+
+-- `dir` against `here`: absolute as it is, relative below `here`.
+pub joined : &str -> &str -> String
+joined here dir =
+  | dir.is_empty ()        = here.to_string ()
+  | dir.starts_with '/'    = dir.to_string ()
+  | _                      = "{here}/{dir}"
+
+-- What systemd takes as MemoryMax: bytes with an optional K, M, G or T, a
+-- percentage, or infinity. Nothing else gets near the command line.
+pub memory_ok : &str -> bool
+memory_ok m =
+  digits = m.trim_end_matches (['K', 'M', 'G', 'T', '%'])
+  | m == "infinity" = true
+  | _               = !(digits.is_empty ()) && m.len () - digits.len () <= 1 && digits.chars ().all (\c -> c.is_ascii_digit ())
+
+-- The command in its own scope in agents.slice: past `memory` it is killed,
+-- not the host, and it never swaps.
+pub scoped : &str -> &str -> Vec String
+scoped memory command =
+  mut argv = (["systemd-run", "--user", "--scope", "-q", "--slice=agents.slice", "-p"].iter ().map (\s -> s.to_string ())).collect () : Vec String
+  argv.push (format! \-> "MemoryMax={memory}")
+  argv.extend (["-p", "MemorySwapMax=0", "--", "bash", "-c"].iter ().map (\s -> s.to_string ()))
+  argv.push (command.to_string ())
+  argv
+
+-- The filter for a shell command, picked as the hook picks it: none for a
+-- shape the hook leaves alone; the one filter all its parts share, or tools
+-- for cargo and tools together (tools leaves out what cargo does and more).
+pub kind_for : &str -> Kind
+kind_for command =
+  Some parts = split command else return Kind::Text
+  roles = (parts.iter ().map (\p -> role (&p.words))).collect () : Vec Role
+  kinds = (roles.iter ().filter_map (\r -> filter_of r)).collect () : Vec Kind
+  | roles.contains (&Role::Blocker) || kinds.is_empty ()                   = Kind::Text
+  | kinds.iter ().all (\k -> *k == kinds[0])                                = kinds[0]
+  | kinds.iter ().all (\k -> *k == Kind::Cargo || *k == Kind::Tools)       = Kind::Tools
+  | _                                                                      = Kind::Text
+
+filter_of : &Role -> Option Kind
+filter_of r =
+  | r is Role::Filtered k = Some (*k)
+  | _                     = None
+
+-- The PreToolUse payload the vctx hook judges: the call as a Bash call.
+pub payload_of : &str -> &str -> String
+payload_of command cwd =
+  mut input = Map::new ()
+  input.insert (.to_string "command") (Value::from command)
+  mut call = Map::new ()
+  call.insert (.to_string "hook_event_name") (Value::from "PreToolUse")
+  call.insert (.to_string "tool_name") (Value::from "Bash")
+  call.insert (.to_string "tool_input") (Value::Object input)
+  call.insert (.to_string "cwd") (Value::from cwd)
+  (Value::Object call).to_string ()
+
+-- What the vctx hook's exit code, stdout and stderr mean for `command`. Any
+-- doubt is a refusal: the hook failed, said something unreadable, denied, or
+-- asked (there is nobody to ask here).
+pub verdict_of : Option i32 -> &str -> &str -> &str -> Judged
+verdict_of code out err command =
+  parsed = serde_json::from_str (out.trim ()) : Result Value serde_json::Error
+  | code != Some 0     =
+    exit = code.map_or (.to_string "a signal") (\c -> "exit {c}")
+    Judged::Refused "the credential guard (vctx hook pre-tool-use) failed ({exit}): {err.trim ()}. Refused (fail closed)."
+  | out.trim ().is_empty () = Judged::Allowed (command.to_string ())
+  | parsed is Ok v     = decided (&v["hookSpecificOutput"]) command
+  | _                  = Judged::Refused (.to_string "the credential guard (vctx hook pre-tool-use) answered something that is not JSON. Refused (fail closed).")
+
+decided : &Value -> &str -> Judged
+decided h command =
+  decision = h["permissionDecision"].as_str ()
+  reason   = (h["permissionDecisionReason"].as_str ()).unwrap_or "refused by the credential guard"
+  | decision == Some "deny" || decision == Some "ask" = Judged::Refused (reason.to_string ())
+  | h["updatedInput"]["command"].as_str () is Some c  = Judged::Allowed (c.to_string ())
+  | _                                                 = Judged::Allowed (command.to_string ())
+
+-- How long to wait before looking again, `elapsed` into a job: short at
+-- first, so a quick command is not kept waiting.
+pub pause : u64 -> u64
+pause elapsed =
+  | elapsed < 1000  = 5
+  | elapsed < 10000 = 50
+  | _               = 200
+
+-- One command `run` started, and what is known of it.
+@derive Debug Clone PartialEq Eq
+pub data Job
+  pub id         u32
+  pub command    String
+  pub kind       Kind
+  pub pid        u32
+  pub log        String
+  pub start      u64
+  pub background bool
+  pub ended      (Option Ended)
+  pub took       u64
+  pub why        String
+  pub shown      (Option String)
+
+@derive Debug Clone Default
+pub data Jobs
+  pub next u32
+  pub all  (Vec Job)
+
+-- A new job's number.
+pub numbered : &mut Jobs -> u32
+numbered jobs =
+  jobs.next += 1
+  jobs.next
+
+pub found : &Jobs -> u32 -> Option Job
+found jobs id = (jobs.all.iter ().find (\j -> j.id == id)).cloned ()
+
+-- The job ended at `now`; only the first end counts.
+pub ended_at : &mut Jobs -> u32 -> Ended -> u64 -> ()
+ended_at jobs id how now =
+  | jobs.all.iter_mut ().find (\j -> j.id == id) is Some j =
+    | j.ended.is_none () =
+      j.ended := Some how
+      j.took := now.saturating_sub j.start
+  ()
+
+-- Why the job was stopped: its timeout, or a `kill`.
+pub stopped_for : &mut Jobs -> u32 -> String -> ()
+stopped_for jobs id why =
+  | jobs.all.iter_mut ().find (\j -> j.id == id) is Some j = j.why := why
+  ()
+
+-- The job's report, made once: later asks get the same text.
+pub reported : &mut Jobs -> u32 -> String -> ()
+reported jobs id text =
+  | jobs.all.iter_mut ().find (\j -> j.id == id) is Some j = j.shown := Some text
+  ()
+
+-- The jobs still running.
+pub running : &Jobs -> Vec Job
+running jobs = (jobs.all.iter ().filter (\j -> j.ended.is_none ())).cloned ().collect ()
+
+-- The whole of `text` through a fresh engine, the raw file at `log`: what to
+-- print, and whether it names the raw file (else the file can go).
+pub folded : Kind -> Option String -> &str -> (String, bool)
+folded kind log text =
+  mut e   = engine kind log
+  mut out = String::new ()
+  mut it  = text.split_inclusive '\n'
+  loop
+    Some line = it.next () else break
+    out.push_str (&feed (&mut e) line)
+  out.push_str (&finish (&mut e))
+  (out, referred (&e))
+
+secs_of : u64 -> String
+secs_of ms =
+  | ms < 1000 = String::new ()
+  | _         = " {ms / 1000}s"
+
+-- The line before the output, or none: a command that succeeded and printed
+-- something gets nothing, as under the Bash tool.
+pub status_line : Option Ended -> &str -> u64 -> bool -> Option String
+status_line ended why took empty =
+  base =
+    | ended is Some (Ended::Code c)   = "exit {c}{secs_of took}"
+    | ended is Some (Ended::Signal s) = "killed by signal {s}{secs_of took}"
+    | _                               = "running{secs_of took}"
+  | !(why.is_empty ())                         = Some "{why}; {base}"
+  | ended == Some (Ended::Code 0) && !empty    = None
+  | _                                          = Some base
+
+-- A Tool's answer: its text, and whether it is an error.
+@derive Debug Clone PartialEq Eq
+pub data Answer
+  pub text  String
+  pub error bool
+
+pub ok_answer : String -> Answer
+ok_answer text = Answer {
+  text,
+  error = false,
+}
+
+pub err_answer : String -> Answer
+err_answer text = Answer {
+  text,
+  error = true,
+}
+
+-- An ended job's report over its raw output: the answer, and whether the raw
+-- file is worth keeping.
+pub report : &Job -> &str -> (Answer, bool)
+report job text =
+  (out, keep) = folded job.kind (Some (job.log.clone ())) text
+  shown =
+    | status_line job.ended (&job.why) job.took (out.is_empty ()) is Some line = "{line}\n{out}"
+    | _                                                                        = out
+  (Answer {
+    text = shown,
+    error = failed job,
+  }, keep)
+
+-- A job that did not exit 0 by itself.
+pub failed : &Job -> bool
+failed job = job.ended != Some (Ended::Code 0) || !(job.why.is_empty ())
+
+-- A job that is still running: its number, for how long, and its raw file.
+pub running_line : &Job -> u64 -> String
+running_line job now = "job {job.id} running {(now.saturating_sub job.start) / 1000}s; raw {job.log}"
+
+-- What a running job printed so far: the last `tail` lines as they are, or
+-- all of it through its filter.
+pub so_far : &Job -> &str -> Option usize -> u64 -> String
+so_far job text tail now =
+  body =
+    | tail is Some n = tail_of text n
+    | _              = (folded job.kind (Some (job.log.clone ())) text).0
+  "{running_line job now}\n{body}"
+
+-- The last `n` lines of `text`.
+pub tail_of : &str -> usize -> String
+tail_of text n =
+  lines = (text.split_inclusive '\n').collect () : Vec (&str)
+  from  = lines.len ().saturating_sub n
+  (lines.get (from..lines.len ())).map_or (String::new ()) (\l -> l.concat ())
+
+-- `jobs`: one line per background job, newest last.
+pub listing : &Jobs -> u64 -> String
+listing jobs now =
+  mut out = String::new ()
+  mut it  = jobs.all.iter ().filter (\j -> j.background)
+  loop
+    Some j = it.next () else break
+    state =
+      | j.ended is Some (Ended::Code c)   = "exit {c} {j.took / 1000}s"
+      | j.ended is Some (Ended::Signal s) = "signal {s} {j.took / 1000}s"
+      | _                                 = "running {(now.saturating_sub j.start) / 1000}s"
+    short = (j.command.chars ().take SHOWN).collect () : String
+    more =
+      | j.command.chars ().count () > SHOWN = "…"
+      | _                                   = ""
+    out.push_str (&"{j.id} {state} {short.replace '\n' " "}{more}\n")
+  | out.is_empty () = .to_string "no jobs\n"
+  | _               = out
+
+@cfg test
+job_of : u32 -> &str -> Option Ended -> Job
+job_of id command ended = Job {
+  id,
+  command = command.to_string (),
+  kind = kind_for command,
+  pid = 100 + id,
+  log = .to_string "/raw",
+  start = 1000,
+  background = true,
+  ended,
+  took = 2500,
+  why = String::new (),
+  shown = None,
+}
+
+test "a run's arguments: defaults, limits, and a directory below the server's"
+  here = "/srv/w"
+  v    = serde_json::json!({"command": "cargo test"})
+  a    = (asked (&v) here).expect "asked"
+  assert_eq! \-> (a.cwd.as_str (), a.timeout, a.background, a.memory.as_str ()) \-> ("/srv/w", 120000, false, "8G")
+  w = serde_json::json!({"command": "x", "cwd": "sub", "timeout_s": 5, "background": true, "memory_max": "512M"})
+  b = (asked (&w) here).expect "asked"
+  assert_eq! \-> (b.cwd.as_str (), b.timeout, b.background, b.memory.as_str ()) \-> ("/srv/w/sub", 5000, true, "512M")
+  assert_eq! \-> joined here "/abs" \-> "/abs"
+  assert! \-> (asked (&serde_json::json!({"command": "  "})) here).is_err ()
+  assert! \-> (asked (&serde_json::json!({"command": "x", "timeout_s": 0})) here).is_err ()
+  assert! \-> (asked (&serde_json::json!({"command": "x", "timeout_s": 601})) here).is_err ()
+  assert! \-> (asked (&serde_json::json!({"command": "x", "memory_max": "8G -p X=1"})) here).is_err ()
+
+test "memory sizes systemd takes, and nothing else"
+  mut good = ["8G", "512M", "1024", "50%", "infinity", "2T", "64K"].iter ()
+  loop
+    Some m = good.next () else break
+    assert! \-> memory_ok m \-> "{m}"
+  mut bad = ["", "G", "8GG", "8 G", "-1", "8G;", "lots"].iter ()
+  loop
+    Some m = bad.next () else break
+    assert! \-> !(memory_ok m) \-> "{m}"
+
+test "every command runs in its own scope under a memory cap, with no swap"
+  assert_eq! \-> scoped "8G" "cargo test && echo 'a b'" \-> ["systemd-run", "--user", "--scope", "-q", "--slice=agents.slice", "-p", "MemoryMax=8G", "-p", "MemorySwapMax=0", "--", "bash", "-c", "cargo test && echo 'a b'"].to_vec ()
+
+test "the filter is picked as the hook picks it"
+  assert_eq! \-> kind_for "cargo test" \-> Kind::Cargo
+  assert_eq! \-> kind_for "cd x && git status" \-> Kind::Status
+  assert_eq! \-> kind_for "cargo build && nix build" \-> Kind::Tools
+  assert_eq! \-> kind_for "git status; git log" \-> Kind::Text
+  assert_eq! \-> kind_for "cargo test | tail" \-> Kind::Text
+  assert_eq! \-> kind_for "cargo test && grep x y" \-> Kind::Text
+  assert_eq! \-> kind_for "echo hi" \-> Kind::Text
+
+test "the guard's payload is a Bash call with its directory"
+  v = (serde_json::from_str (&payload_of "ls 'a b'" "/srv")).expect "json" : Value
+  assert_eq! \-> v["tool_name"] \-> "Bash"
+  assert_eq! \-> v["tool_input"]["command"] \-> "ls 'a b'"
+  assert_eq! \-> v["cwd"] \-> "/srv"
+
+test "the guard's answer: silence allows, a rewrite is run, anything else refuses"
+  assert_eq! \-> verdict_of (Some 0) "" "" "git status" \-> Judged::Allowed (.to_string "git status")
+  rewrite = "{{\"hookSpecificOutput\":{{\"hookEventName\":\"PreToolUse\",\"updatedInput\":{{\"command\":\"vctx read a\"}}}}}}"
+  assert_eq! \-> verdict_of (Some 0) rewrite "" "cat a" \-> Judged::Allowed (.to_string "vctx read a")
+  deny = "{{\"hookSpecificOutput\":{{\"permissionDecision\":\"deny\",\"permissionDecisionReason\":\"a credential\"}}}}"
+  assert_eq! \-> verdict_of (Some 0) deny "" "cat k" \-> Judged::Refused (.to_string "a credential")
+  ask = "{{\"hookSpecificOutput\":{{\"permissionDecision\":\"ask\"}}}}"
+  assert_eq! \-> verdict_of (Some 0) ask "" "x" \-> Judged::Refused (.to_string "refused by the credential guard")
+  allow = "{{\"hookSpecificOutput\":{{\"permissionDecision\":\"allow\"}}}}"
+  assert_eq! \-> verdict_of (Some 0) allow "" "x" \-> Judged::Allowed (.to_string "x")
+  junk = verdict_of (Some 0) "nope" "" "x"
+  assert! \-> matches!(junk, Judged::Refused(_))
+  broken = verdict_of (Some 2) "" "broken policy" "x"
+  assert! \-> matches!(broken, Judged::Refused(ref w) if w.contains("exit 2") && w.contains("broken policy"))
+  killed = verdict_of None "" "" "x"
+  assert! \-> matches!(killed, Judged::Refused(ref w) if w.contains("a signal"))
+
+test "waits are short at first"
+  assert_eq! \-> [pause 0, pause 5000, pause 60000] \-> [5, 50, 200]
+
+test "the jobs table: numbers, the first end, why, the report"
+  mut jobs = Jobs::default ()
+  assert_eq! \-> (numbered (&mut jobs), numbered (&mut jobs)) \-> (1, 2)
+  jobs.all.push (job_of 1 "sleep 9" None)
+  ended_at (&mut jobs) 1 (Ended::Signal 15) 4000
+  ended_at (&mut jobs) 1 (Ended::Code 0) 9000
+  stopped_for (&mut jobs) 1 (.to_string "killed")
+  reported (&mut jobs) 1 (.to_string "done")
+  j = (found (&jobs) 1).expect "found"
+  assert_eq! \-> (j.ended, j.took, j.why.as_str (), j.shown.as_deref ()) \-> (Some (Ended::Signal 15), 3000, "killed", Some "done")
+  assert! \-> (found (&jobs) 9).is_none () && (running (&jobs)).is_empty ()
+  ended_at (&mut jobs) 9 (Ended::Code 0) 1
+  stopped_for (&mut jobs) 9 (String::new ())
+  reported (&mut jobs) 9 (String::new ())
+
+test "reports: success says nothing extra, failure says how and how long"
+  ok = job_of 1 "git log" (Some (Ended::Code 0))
+  (a, keep) = report (&ok) "abc\n"
+  assert_eq! \-> (a.text.as_str (), a.error, keep) \-> ("abc\n", false, false)
+  (b, _) = report (&ok) ""
+  assert_eq! \-> b.text \-> "exit 0 2s\n"
+  bad = job_of 2 "nix build" (Some (Ended::Code 1))
+  (c, _) = report (&bad) "error: no\n"
+  assert_eq! \-> (c.text.as_str (), c.error) \-> ("exit 1 2s\nerror: no\n", true)
+  mut slow = job_of 3 "sleep 9" (Some (Ended::Signal 15))
+  slow.why := .to_string "timed out after 120s"
+  slow.took := 10
+  (d, _) = report (&slow) ""
+  assert_eq! \-> d.text \-> "timed out after 120s; killed by signal 15\n"
+  assert_eq! \-> status_line None "" 0 true \-> Some (.to_string "running")
+
+test "what a job printed so far, and the list of jobs"
+  j    = job_of 4 "cargo build" None
+  text = "a\nb\nc\n"
+  assert_eq! \-> so_far (&j) text (Some 2) 6000 \-> "job 4 running 5s; raw /raw\nb\nc\n"
+  assert_eq! \-> so_far (&j) text None 6000 \-> "job 4 running 5s; raw /raw\na\nb\nc\n"
+  assert_eq! \-> tail_of "x" 0 \-> ""
+  mut jobs = Jobs::default ()
+  assert_eq! \-> listing (&jobs) 0 \-> "no jobs\n"
+  jobs.all.push (j)
+  jobs.all.push (job_of 5 "git push" (Some (Ended::Code 0)))
+  jobs.all.push (job_of 6 "x" (Some (Ended::Signal 9)))
+  mut fg = job_of 7 "fg" (Some (Ended::Code 0))
+  fg.background := false
+  jobs.all.push fg
+  long  = "a".repeat 70
+  short = "a".repeat 55
+  jobs.all.push (job_of 8 (&"echo {long}\nmore") None)
+  want = "4 running 5s cargo build\n5 exit 0 2s git push\n6 signal 9 2s x\n8 running 5s echo {short}…\n"
+  assert_eq! \-> listing (&jobs) 6000 \-> want

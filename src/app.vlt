@@ -6,7 +6,7 @@ import std::process::ExitCode
 import crate::command::kind_of
 import crate::noise::{Kind, kind_named}
 
-pub const USAGE : &str = "usage: vrun -- CMD [ARGS...]      run CMD, print its output without the noise, exit as it did\n       vrun -c 'SHELL COMMAND'    the same for a shell command (bash -c)\n       CMD 2>&1 | vrun filter KIND\n                                  only the filter; KIND is cargo, tools, status, text or watch\n       vrun hook pre-tool-use     Claude Code's PreToolUse hook: JSON on stdin, JSON on stdout\n       VRUN_DISABLED=1            turns all of it off: commands run as if vrun were not there\n       vrun --version | --help"
+pub const USAGE : &str = "usage: vrun -- CMD [ARGS...]      run CMD, print its output without the noise, exit as it did\n       vrun -c 'SHELL COMMAND'    the same for a shell command (bash -c)\n       CMD 2>&1 | vrun filter KIND\n                                  only the filter; KIND is cargo, tools, status, text or watch\n       vrun hook pre-tool-use     Claude Code's PreToolUse hook: JSON on stdin, JSON on stdout\n       vrun mcp                   an MCP server on stdio: the tools run, jobs, wait, output and kill\n       VRUN_DISABLED=1            turns all of it off: commands run as if vrun were not there\n       vrun --version | --help"
 
 usage_error : &str -> ExitCode
 usage_error why =
@@ -60,6 +60,7 @@ start =
     | kind_named next is Some k = crate::live::filter k
     | _                         = usage_error (&"no filter named {next}")
   | first == "hook" && next == "pre-tool-use"   = hook ()
+  | first == "mcp" && args.len () == 1          = crate::host::mcp ()
   | first == "--version"                        =
     println! \-> "vrun {env! \-> "CARGO_PKG_VERSION"}"
     ExitCode::SUCCESS
