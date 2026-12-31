@@ -1,6 +1,6 @@
 [package]
 name = "id_vrun"
-version = "0.4.2"
+version = "0.4.3"
 edition = "2024"
 authors = ["Industrial"]
 description = "Run a command and print its output without the noise: progress and passes folded into counts, every error kept, the raw output one path away. Written in Voltaic on id_effect"
