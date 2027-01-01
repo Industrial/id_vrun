@@ -23,6 +23,12 @@
 - `vrun mcp` runs in a delegated systemd scope of its own and gives each command a cgroup
   with its memory cap there, instead of a scope per command; first polls are 1 ms apart.
 
+## 0.4.5
+
+### Fixes and other changes
+
+- chore(deps): bump 2 dependencies to their latest releases (#27) (a374a19)
+
 ## 0.4.4
 
 ### Fixes and other changes
