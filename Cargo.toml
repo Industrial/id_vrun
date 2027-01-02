@@ -41,8 +41,8 @@ proptest = "1"
 # Pinned exactly: the compiler decides what this tool keeps. Bump deliberately
 # and re-run the tests.
 [build-dependencies]
-voltaic-driver = "=3.1.0"
-voltaic-diag = "=3.1.0"
+voltaic-driver = "=3.2.0"
+voltaic-diag = "=3.2.0"
 
 [lib]
 name = "id_vrun"
